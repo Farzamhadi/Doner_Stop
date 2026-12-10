@@ -8,6 +8,7 @@ import {
   Shuffle,
   Square,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -17,6 +18,8 @@ import {
   SpinPhysicsMode,
 } from '../engine/sequencerMath';
 import { RecordingResult } from '../audio/synthEngine';
+import { MAX_PLAYERS, PLAYER_SEATS } from '../multiplayer/jamProtocol';
+import { JamSessionSnapshot } from '../multiplayer/jamSessionManager';
 
 export interface MinimalHudProps {
   isPlaying: boolean;
@@ -28,6 +31,8 @@ export interface MinimalHudProps {
   isRecording: boolean;
   recordRemaining: number;
   recording: RecordingResult | null;
+  jamSession: JamSessionSnapshot;
+  onOpenJamModal: () => void;
   onTogglePlay: () => void;
   onSetAudioMode: (mode: AudioMode) => void;
   onSetSpinMode: (mode: SpinPhysicsMode) => void;
@@ -51,6 +56,8 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
   isRecording,
   recordRemaining,
   recording,
+  jamSession,
+  onOpenJamModal,
   onTogglePlay,
   onSetAudioMode,
   onSetSpinMode,
@@ -77,22 +84,26 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
   }, []);
 
   const activePlayheadCount = playheads.filter(Boolean).length;
+  const occupiedSeats = new Set(jamSession.players.map((p) => p.seat));
+  const connectedCount = jamSession.players.length;
+  const isInJamRoom =
+    (jamSession.role === 'host' || jamSession.role === 'guest') && Boolean(jamSession.roomCode);
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5">
-      {/* Top Row: Quiet Brand Title & Helper Hint (Left) + Recording/Download Action (Right) */}
+      {/* Top Row: Quiet Brand Title & Helper Hint (Left) + Recording/Jam Session Pill (Right) */}
       <div className="flex items-start justify-between gap-3">
-        <header className="pointer-events-auto">
+        <header className="pointer-events-auto min-w-0">
           <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-[#1e1d1a] leading-none">
             DÖNER-1
           </h1>
-          <p className="hidden sm:block mt-1.5 text-xs text-[#3f3b34] leading-snug whitespace-nowrap">
+          <p className="hidden md:block mt-1.5 text-xs text-[#3f3b34] leading-snug whitespace-nowrap">
             Click pads to sequence · Drag rings to spin independently · Drag backdrop to orbit
           </p>
         </header>
 
-        {/* Live Recording Countdown or Completed Loop Download */}
-        <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+        {/* Top-Right Controls: Recording/Download + Compact JAM SESSION (N/4) Pill */}
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
           {isRecording && (
             <div
               role="status"
@@ -114,11 +125,11 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
           )}
 
           {!isRecording && recording && (
-            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#f4f1ea] text-[#1e1d1a] border border-[#1e1d1a]/15 shadow-sm">
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#f4f1ea] text-[#1e1d1a] border border-[#1e1d1a]/15 shadow-sm">
               <a
                 href={recording.url}
                 download={recording.filename}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#e53935] hover:bg-[#cf2e2a] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium bg-[#e53935] hover:bg-[#cf2e2a] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 Download Loop ({recording.durationSec.toFixed(1)}s)
@@ -127,12 +138,50 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
                 type="button"
                 onClick={onDismissRecording}
                 aria-label="Dismiss loop download"
-                className="p-1.5 text-[#5a564f] hover:text-[#1e1d1a] rounded transition-colors cursor-pointer"
+                className="p-1 text-[#5a564f] hover:text-[#1e1d1a] rounded transition-colors cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
           )}
+
+          {/* Compact JAM SESSION (N/4) Pill + 4 Static Player Indicator Dots */}
+          <button
+            type="button"
+            data-testid="jam-session-button"
+            onClick={onOpenJamModal}
+            aria-label={`Open Jam Session lobby, ${connectedCount} of ${MAX_PLAYERS} players connected`}
+            className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-[#f4f1ea] hover:bg-[#faf8f3] text-[#1e1d1a] border border-[#1e1d1a]/18 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Users className="w-3.5 h-3.5 text-[#38342e] shrink-0" aria-hidden="true" />
+            <span className="font-mono-tech text-[11px] font-semibold tracking-wide">
+              <span className="hidden sm:inline">
+                {isInJamRoom ? `JAM ${jamSession.roomCode}` : 'JAM SESSION'} ({connectedCount}/
+                {MAX_PLAYERS})
+              </span>
+              <span className="sm:hidden">
+                {isInJamRoom ? jamSession.roomCode : 'JAM'} ({connectedCount}/{MAX_PLAYERS})
+              </span>
+            </span>
+            <span
+              className="inline-flex items-center gap-1 pl-1.5 border-l border-[#1e1d1a]/14"
+              aria-hidden="true"
+            >
+              {PLAYER_SEATS.map((seat) => {
+                const isConnected = occupiedSeats.has(seat.seat);
+                return (
+                  <span
+                    key={seat.seat}
+                    title={`Player ${seat.seat + 1} (${seat.colorName}): ${isConnected ? 'Connected' : 'Open'}`}
+                    className="inline-block w-2 h-2 rounded-full transition-colors"
+                    style={{
+                      backgroundColor: isConnected ? seat.color : '#c8c3b8',
+                    }}
+                  />
+                );
+              })}
+            </span>
+          </button>
         </div>
       </div>
 

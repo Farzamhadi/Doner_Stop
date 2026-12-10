@@ -24,6 +24,17 @@ import {
   createTopPillButtonGeometry,
 } from './geometries';
 
+export interface RemotePadHighlightState {
+  color: string;
+  intensity: number;
+}
+
+export interface RemoteRingHighlightState {
+  color: string;
+  intensity: number;
+  holding: boolean;
+}
+
 export interface SequencerStackProps {
   pads: boolean[][];
   playheads: [boolean, boolean, boolean, boolean];
@@ -33,16 +44,27 @@ export interface SequencerStackProps {
   spinMode: SpinPhysicsMode;
   ringPhysicsRef: React.MutableRefObject<RingPhysicsState[]>;
   ringSpeedRatiosRef: React.MutableRefObject<number[]>;
+  ringDriftCorrectionRef: React.MutableRefObject<number[]>;
+  remotePadHighlightRef: React.MutableRefObject<(RemotePadHighlightState | null)[][]>;
+  remoteRingHighlightRef: React.MutableRefObject<(RemoteRingHighlightState | null)[]>;
   plasticBump: THREE.CanvasTexture;
   brushedSteelMap: THREE.CanvasTexture;
   onTogglePad: (ringIndex: number, stepIndex: number) => void;
   onTogglePlayhead: (playheadIndex: number) => void;
   onDragLockChange: (locked: boolean) => void;
+  onRingSpinBroadcast?: (
+    ringIndex: number,
+    rotation: number,
+    angularVelocity: number,
+    lockedSpeedRatio: number | null,
+    isDragging: boolean,
+  ) => void;
 }
 
 const INACTIVE_PAD_COLOR = new THREE.Color('#b4afa4');
 const WHITE_COLOR = new THREE.Color('#ffffff');
 const _tmpColor = new THREE.Color();
+const _haloColor = new THREE.Color();
 
 export const SequencerStack: React.FC<SequencerStackProps> = ({
   pads,
@@ -53,11 +75,15 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
   spinMode,
   ringPhysicsRef,
   ringSpeedRatiosRef,
+  ringDriftCorrectionRef,
+  remotePadHighlightRef,
+  remoteRingHighlightRef,
   plasticBump,
   brushedSteelMap,
   onTogglePad,
   onTogglePlayhead,
   onDragLockChange,
+  onRingSpinBroadcast,
 }) => {
   // Keep latest props in refs so useFrame & global pointer handlers never go stale
   const padsRef = useRef(pads);
@@ -72,6 +98,8 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
   audioModeRef.current = audioMode;
   const spinModeRef = useRef(spinMode);
   spinModeRef.current = spinMode;
+  const onRingSpinBroadcastRef = useRef(onRingSpinBroadcast);
+  onRingSpinBroadcastRef.current = onRingSpinBroadcast;
 
   // Shared procedural geometries
   const platterGeos = useMemo(
@@ -79,6 +107,7 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
     [],
   );
   const padGeos = useMemo(() => RING_SPECS.map((spec) => createPadGeometry(spec.shape)), []);
+  const padHaloGeo = useMemo(() => new THREE.RingGeometry(0.132, 0.168, 24), []);
   const spindleFinialGeo = useMemo(() => createSpindleFinialGeometry(), []);
   const topPillGeo = useMemo(() => createTopPillButtonGeometry(), []);
 
@@ -86,10 +115,11 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
     return () => {
       platterGeos.forEach((g) => g.dispose());
       padGeos.forEach((g) => g.dispose());
+      padHaloGeo.dispose();
       spindleFinialGeo.dispose();
       topPillGeo.dispose();
     };
-  }, [platterGeos, padGeos, spindleFinialGeo, topPillGeo]);
+  }, [platterGeos, padGeos, padHaloGeo, spindleFinialGeo, topPillGeo]);
 
   // Pre-parsed Three colors for each ring
   const glowColors = useMemo(
@@ -99,7 +129,11 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
 
   // Refs for zero-GC animation updates
   const ringGroupRefs = useRef<(THREE.Group | null)[]>([null, null, null, null, null]);
+  const remoteRingHaloRefs = useRef<(THREE.Mesh | null)[]>([null, null, null, null, null]);
   const padMeshRefs = useRef<(THREE.Mesh | null)[][]>(
+    Array.from({ length: NUM_RINGS }, () => new Array<THREE.Mesh | null>(STEPS_PER_RING).fill(null)),
+  );
+  const remotePadHaloRefs = useRef<(THREE.Mesh | null)[][]>(
     Array.from({ length: NUM_RINGS }, () => new Array<THREE.Mesh | null>(STEPS_PER_RING).fill(null)),
   );
   const padPressAnimRef = useRef<number[][]>(
@@ -111,26 +145,32 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
   const topBtnRefs = useRef<(THREE.Mesh | null)[]>([null, null, null, null]);
   const topBtnAnimRef = useRef<number[]>([0, 0, 0, 0]);
 
-  // Manual Ring Spin / Pad Click Pointer Tracking
+  // Manual Ring Spin / Pad Click Pointer Tracking (supports mouse + touch pointerId)
   const dragStateRef = useRef<{
     active: boolean;
+    pointerId: number | null;
+    pointerType: string;
     ringIndex: number;
     stepIndex: number | null;
     startX: number;
     startY: number;
     lastX: number;
     lastTime: number;
+    lastBroadcastMs: number;
     totalTravel: number;
     hasMoved: boolean;
     smoothedVelocity: number;
   }>({
     active: false,
+    pointerId: null,
+    pointerType: 'mouse',
     ringIndex: -1,
     stepIndex: null,
     startX: 0,
     startY: 0,
     lastX: 0,
     lastTime: 0,
+    lastBroadcastMs: 0,
     totalTravel: 0,
     hasMoved: false,
     smoothedVelocity: 0,
@@ -140,6 +180,7 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
     const handlePointerMove = (e: PointerEvent) => {
       const drag = dragStateRef.current;
       if (!drag.active || drag.ringIndex < 0) return;
+      if (drag.pointerId !== null && e.pointerId !== drag.pointerId) return;
 
       const now = performance.now();
       const dx = e.clientX - drag.lastX;
@@ -150,8 +191,9 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
       drag.lastX = e.clientX;
       drag.lastTime = now;
 
-      // Only start spinning the ring once the user moves past click threshold (5px)
-      if (drag.totalTravel >= 5) {
+      const dragThreshold = drag.pointerType === 'touch' ? 8 : 5;
+      // Only start spinning the ring once the user moves past click/tap threshold
+      if (drag.totalTravel >= dragThreshold) {
         const ring = ringPhysicsRef.current[drag.ringIndex];
         ring.isDragging = true;
 
@@ -172,6 +214,18 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
           drag.smoothedVelocity = drag.smoothedVelocity * 0.45 + instVel * 0.55;
         }
         ring.angularVelocity = drag.smoothedVelocity;
+
+        // Broadcast live ring spin at ~25Hz to multiplayer peers
+        if (now - drag.lastBroadcastMs >= 40) {
+          drag.lastBroadcastMs = now;
+          onRingSpinBroadcastRef.current?.(
+            drag.ringIndex,
+            ring.rotation,
+            ring.angularVelocity,
+            ring.lockedSpeedRatio,
+            true,
+          );
+        }
 
         // Live turntable scratch triggering while dragging!
         const baseVel = bpmToAngularVelocity(bpmRef.current);
@@ -196,16 +250,19 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
       }
     };
 
-    const handlePointerUp = () => {
+    const handlePointerUp = (e: PointerEvent) => {
       const drag = dragStateRef.current;
       if (!drag.active) return;
+      if (drag.pointerId !== null && e.pointerId !== drag.pointerId) return;
 
       const rIdx = drag.ringIndex;
       const sIdx = drag.stepIndex;
-      const wasClick = drag.totalTravel < 6;
+      const clickThreshold = drag.pointerType === 'touch' ? 9 : 6;
+      const wasClick = drag.totalTravel < clickThreshold;
       const releaseVel = drag.smoothedVelocity;
 
       drag.active = false;
+      drag.pointerId = null;
       drag.ringIndex = -1;
       drag.stepIndex = null;
       onDragLockChange(false);
@@ -234,6 +291,14 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
           if (spinModeRef.current === 'lock') {
             ring.lockedSpeedRatio = computeLockedSpeedRatio(clampedVel, bpmRef.current);
           }
+          // Immediate release sync to all multiplayer peers
+          onRingSpinBroadcastRef.current?.(
+            rIdx,
+            ring.rotation,
+            ring.angularVelocity,
+            ring.lockedSpeedRatio,
+            false,
+          );
         }
       }
     };
@@ -257,12 +322,15 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
     synthEngine.ensureContext();
     dragStateRef.current = {
       active: true,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType || 'mouse',
       ringIndex,
       stepIndex,
       startX: e.clientX,
       startY: e.clientY,
       lastX: e.clientX,
       lastTime: performance.now(),
+      lastBroadcastMs: 0,
       totalTravel: 0,
       hasMoved: false,
       smoothedVelocity: 0,
@@ -294,6 +362,19 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
         padsRef.current[r],
         playheadsRef.current,
       );
+      // Smoothly interpolate angular drift from Host's 2-second clock heartbeat
+      const drift = ringDriftCorrectionRef.current[r];
+      if (!nextState.isDragging && Math.abs(drift) > 1e-4) {
+        if (Math.abs(drift) > 0.75) {
+          nextState.rotation += drift;
+          ringDriftCorrectionRef.current[r] = 0;
+        } else {
+          const step = drift * (1 - Math.exp(-8 * dt));
+          nextState.rotation += step;
+          ringDriftCorrectionRef.current[r] = drift - step;
+        }
+      }
+
       ringPhysicsRef.current[r] = nextState;
 
       // Update live speed ratio for the 3D OLED screen
@@ -304,6 +385,29 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
       const group = ringGroupRefs.current[r];
       if (group) {
         group.rotation.y = nextState.rotation;
+      }
+
+      // Animate remote ring grab/spin halo in the remote player's seat color
+      const ringHalo = remoteRingHaloRefs.current[r];
+      const ringHighlight = remoteRingHighlightRef.current[r];
+      if (ringHalo) {
+        if (ringHighlight && (ringHighlight.holding || ringHighlight.intensity > 0.02)) {
+          ringHighlight.intensity = ringHighlight.holding
+            ? THREE.MathUtils.damp(ringHighlight.intensity, 0.95, 10, dt)
+            : THREE.MathUtils.damp(ringHighlight.intensity, 0, 5.2, dt);
+          ringHalo.visible = true;
+          const haloMat = ringHalo.material as THREE.MeshBasicMaterial;
+          _haloColor.set(ringHighlight.color);
+          haloMat.color.copy(_haloColor);
+          haloMat.opacity = Math.min(0.9, ringHighlight.intensity * 0.85);
+          const scale = 1 + (1 - ringHighlight.intensity) * 0.025;
+          ringHalo.scale.set(scale, scale, 1);
+        } else {
+          ringHalo.visible = false;
+          if (ringHighlight && !ringHighlight.holding && ringHighlight.intensity <= 0.02) {
+            remoteRingHighlightRef.current[r] = null;
+          }
+        }
       }
 
       // Fire Web Audio triggers + flash animation spikes
@@ -317,7 +421,7 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
         );
       }
 
-      // Animate all 16 pads on this ring (depression spring + emissive flash decay)
+      // Animate all 16 pads on this ring (depression spring + emissive flash decay + remote touch halo)
       const spec = RING_SPECS[r];
       const glowColor = glowColors[r];
 
@@ -336,29 +440,50 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
         );
 
         const padMesh = padMeshRefs.current[r][s];
-        if (!padMesh) continue;
+        if (padMesh) {
+          const isActive = padsRef.current[r][s];
+          const press = padPressAnimRef.current[r][s];
+          const flash = padFlashAnimRef.current[r][s];
 
-        const isActive = padsRef.current[r][s];
-        const press = padPressAnimRef.current[r][s];
-        const flash = padFlashAnimRef.current[r][s];
+          // Radial depression inward when pressed or triggered
+          const radialOffset = spec.radius - 0.008 - press * 0.032 + flash * 0.014;
+          const theta = s * STEP_ANGLE;
+          padMesh.position.x = Math.sin(theta) * radialOffset;
+          padMesh.position.z = Math.cos(theta) * radialOffset;
 
-        // Radial depression inward when pressed or triggered
-        const radialOffset = spec.radius - 0.008 - press * 0.032 + flash * 0.014;
-        const theta = s * STEP_ANGLE;
-        padMesh.position.x = Math.sin(theta) * radialOffset;
-        padMesh.position.z = Math.cos(theta) * radialOffset;
+          const mat = padMesh.material as THREE.MeshPhysicalMaterial;
+          if (isActive) {
+            // Saturated backlit translucent silicone glow + bright trigger flash
+            _tmpColor.copy(glowColor).lerp(WHITE_COLOR, flash * 0.48);
+            mat.color.copy(_tmpColor);
+            mat.emissive.copy(glowColor);
+            mat.emissiveIntensity = 1.45 + flash * 2.2;
+          } else {
+            mat.color.copy(INACTIVE_PAD_COLOR);
+            mat.emissive.setRGB(0, 0, 0);
+            mat.emissiveIntensity = 0;
+          }
+        }
 
-        const mat = padMesh.material as THREE.MeshPhysicalMaterial;
-        if (isActive) {
-          // Saturated backlit translucent silicone glow + bright trigger flash
-          _tmpColor.copy(glowColor).lerp(WHITE_COLOR, flash * 0.48);
-          mat.color.copy(_tmpColor);
-          mat.emissive.copy(glowColor);
-          mat.emissiveIntensity = 1.45 + flash * 2.2;
-        } else {
-          mat.color.copy(INACTIVE_PAD_COLOR);
-          mat.emissive.setRGB(0, 0, 0);
-          mat.emissiveIntensity = 0;
+        // Animate remote pad toggle halo ring in the actor's player color
+        const padHalo = remotePadHaloRefs.current[r][s];
+        const padHighlight = remotePadHighlightRef.current[r][s];
+        if (padHalo) {
+          if (padHighlight && padHighlight.intensity > 0.02) {
+            padHighlight.intensity = THREE.MathUtils.damp(padHighlight.intensity, 0, 4.6, dt);
+            padHalo.visible = true;
+            const haloMat = padHalo.material as THREE.MeshBasicMaterial;
+            _haloColor.set(padHighlight.color);
+            haloMat.color.copy(_haloColor);
+            haloMat.opacity = Math.min(0.95, padHighlight.intensity * 0.92);
+            const scale = 1.0 + (1 - padHighlight.intensity) * 0.34;
+            padHalo.scale.set(scale, scale, 1);
+          } else {
+            padHalo.visible = false;
+            if (padHighlight && padHighlight.intensity <= 0.02) {
+              remotePadHighlightRef.current[r][s] = null;
+            }
+          }
         }
       }
     }
@@ -589,43 +714,86 @@ export const SequencerStack: React.FC<SequencerStackProps> = ({
             );
           })}
 
-          {/* 16 Radially Arranged Interactive Silicone Button Pads */}
+          {/* Remote Player Ring Spin Halo (briefly glows in remote player's seat color) */}
+          <mesh
+            ref={(el) => {
+              remoteRingHaloRefs.current[rIdx] = el;
+            }}
+            rotation={[Math.PI / 2, 0, 0]}
+            visible={false}
+            raycast={() => null}
+          >
+            <torusGeometry args={[spec.radius + 0.055, 0.016, 10, 64]} />
+            <meshBasicMaterial
+              color="#2ee6c5"
+              transparent
+              opacity={0}
+              depthWrite={false}
+              toneMapped={false}
+            />
+          </mesh>
+
+          {/* 16 Radially Arranged Interactive Silicone Button Pads + Remote Touch Halos */}
           {Array.from({ length: STEPS_PER_RING }).map((_, sIdx) => {
             const theta = sIdx * STEP_ANGLE;
             const px = Math.sin(theta) * (spec.radius - 0.008);
             const pz = Math.cos(theta) * (spec.radius - 0.008);
+            const hx = Math.sin(theta) * (spec.radius + 0.044);
+            const hz = Math.cos(theta) * (spec.radius + 0.044);
             const isActive = pads[rIdx][sIdx];
 
             return (
-              <mesh
-                key={`pad-${rIdx}-${sIdx}`}
-                ref={(el) => {
-                  padMeshRefs.current[rIdx][sIdx] = el;
-                }}
-                geometry={padGeos[rIdx]}
-                position={[px, 0, pz]}
-                rotation={[0, theta, 0]}
-                castShadow
-                receiveShadow
-                onPointerDown={(e) => handleRingPointerDown(e, rIdx, sIdx)}
-                onPointerOver={(e) => {
-                  e.stopPropagation();
-                  if (!dragStateRef.current.active) document.body.style.cursor = 'pointer';
-                }}
-                onPointerOut={() => {
-                  if (!dragStateRef.current.active) document.body.style.cursor = 'auto';
-                }}
-              >
-                <meshPhysicalMaterial
-                  color={isActive ? spec.glowColor : '#b4afa4'}
-                  emissive={isActive ? spec.glowColor : '#000000'}
-                  emissiveIntensity={isActive ? 1.45 : 0}
-                  roughness={0.38}
-                  metalness={0.02}
-                  clearcoat={0.14}
-                  clearcoatRoughness={0.45}
-                />
-              </mesh>
+              <React.Fragment key={`pad-${rIdx}-${sIdx}`}>
+                <mesh
+                  ref={(el) => {
+                    padMeshRefs.current[rIdx][sIdx] = el;
+                  }}
+                  geometry={padGeos[rIdx]}
+                  position={[px, 0, pz]}
+                  rotation={[0, theta, 0]}
+                  castShadow
+                  receiveShadow
+                  onPointerDown={(e) => handleRingPointerDown(e, rIdx, sIdx)}
+                  onPointerOver={(e) => {
+                    e.stopPropagation();
+                    if (!dragStateRef.current.active) document.body.style.cursor = 'pointer';
+                  }}
+                  onPointerOut={() => {
+                    if (!dragStateRef.current.active) document.body.style.cursor = 'auto';
+                  }}
+                >
+                  <meshPhysicalMaterial
+                    color={isActive ? spec.glowColor : '#b4afa4'}
+                    emissive={isActive ? spec.glowColor : '#000000'}
+                    emissiveIntensity={isActive ? 1.45 : 0}
+                    roughness={0.38}
+                    metalness={0.02}
+                    clearcoat={0.14}
+                    clearcoatRoughness={0.45}
+                  />
+                </mesh>
+
+                {/* Remote Player Pad Toggle Halo Ring */}
+                <mesh
+                  ref={(el) => {
+                    remotePadHaloRefs.current[rIdx][sIdx] = el;
+                  }}
+                  geometry={padHaloGeo}
+                  position={[hx, 0, hz]}
+                  rotation={[0, theta, 0]}
+                  visible={false}
+                  raycast={() => null}
+                >
+                  <meshBasicMaterial
+                    color="#2ee6c5"
+                    transparent
+                    opacity={0}
+                    side={THREE.DoubleSide}
+                    depthWrite={false}
+                    toneMapped={false}
+                  />
+                </mesh>
+              </React.Fragment>
             );
           })}
         </group>

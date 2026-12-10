@@ -1,11 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { AudioMode, RingPhysicsState, SpinPhysicsMode } from '../engine/sequencerMath';
+import { getSeatCameraPosition, PlayerSeat } from '../multiplayer/jamProtocol';
 import { BaseUnit } from './BaseUnit';
-import { SequencerStack } from './SequencerStack';
+import {
+  RemotePadHighlightState,
+  RemoteRingHighlightState,
+  SequencerStack,
+} from './SequencerStack';
 import {
   createBrushedSteelTexture,
   createConcreteFloorTextures,
@@ -93,28 +98,98 @@ const SoftwareGlPacer: React.FC<{ active: boolean }> = ({ active }) => {
   return null;
 };
 
-/**
- * Responsive camera framer: adjusts camera distance on narrow mobile viewports so the entire
- * DÖNER-1 tower + base unit fits cleanly without clipping.
- */
-const ResponsiveCameraFramer: React.FC = () => {
-  const { camera, size } = useThree();
-  const initializedRef = useRef(false);
+const _targetCamVec = new THREE.Vector3();
 
+/**
+ * Responsive camera framer + smooth 90-degree player seat perspective glide.
+ * Immediately cancels any automatic glide as soon as the user manually drags OrbitControls.
+ */
+const CameraSeatRig: React.FC<{
+  orbitLocked: boolean;
+  isSoftwareGl: boolean;
+  cameraSeatRequest: { seat: PlayerSeat; nonce: number } | null;
+}> = ({ orbitLocked, isSoftwareGl, cameraSeatRequest }) => {
+  const { camera, size, invalidate } = useThree();
+  const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
+  const currentSeatRef = useRef<PlayerSeat>(0);
+  const initializedRef = useRef(false);
+  const isTransitioningRef = useRef(false);
+  const targetPosRef = useRef<[number, number, number]>([-3.65, 5.1, 8.85]);
+
+  // Reframe cleanly on portrait <-> landscape resize
   useEffect(() => {
-    const aspect = size.width / Math.max(1, size.height);
-    if (aspect < 0.78) {
-      // Portrait mobile framing: step back cleanly to frame elevated tower & base
-      camera.position.set(-4.95, 5.75, 12.2);
-    } else if (!initializedRef.current || aspect >= 0.78) {
-      // Iconic reference 3/4 product framing on desktop & tablet
-      camera.position.set(-3.65, 5.1, 8.85);
+    const isPortrait = size.width / Math.max(1, size.height) < 0.78;
+    const pos = getSeatCameraPosition(currentSeatRef.current, isPortrait);
+    if (!initializedRef.current) {
+      camera.position.set(pos[0], pos[1], pos[2]);
+      initializedRef.current = true;
+    } else if (!isTransitioningRef.current) {
+      camera.position.set(pos[0], pos[1], pos[2]);
+    } else {
+      targetPosRef.current = pos;
     }
-    initializedRef.current = true;
     camera.updateProjectionMatrix();
+    controlsRef.current?.update();
   }, [camera, size.width, size.height]);
 
-  return null;
+  // Smooth glide when switching to a player seat's 90-degree cardinal perspective
+  useEffect(() => {
+    if (!cameraSeatRequest) return;
+    currentSeatRef.current = cameraSeatRequest.seat;
+    const isPortrait = size.width / Math.max(1, size.height) < 0.78;
+    targetPosRef.current = getSeatCameraPosition(cameraSeatRequest.seat, isPortrait);
+    if (isSoftwareGl) {
+      // Snap cleanly on demand-paced software WebGL so automated views settle immediately
+      camera.position.set(
+        targetPosRef.current[0],
+        targetPosRef.current[1],
+        targetPosRef.current[2],
+      );
+      controlsRef.current?.update();
+      isTransitioningRef.current = false;
+      invalidate();
+    } else {
+      isTransitioningRef.current = true;
+      invalidate();
+    }
+  }, [cameraSeatRequest, camera, size.width, size.height, isSoftwareGl, invalidate]);
+
+  useFrame((_, delta) => {
+    if (!isTransitioningRef.current) return;
+    const dt = Math.min(delta, 0.08);
+    const [tx, ty, tz] = targetPosRef.current;
+    camera.position.x = THREE.MathUtils.damp(camera.position.x, tx, 6.5, dt);
+    camera.position.y = THREE.MathUtils.damp(camera.position.y, ty, 6.5, dt);
+    camera.position.z = THREE.MathUtils.damp(camera.position.z, tz, 6.5, dt);
+    controlsRef.current?.update();
+
+    _targetCamVec.set(tx, ty, tz);
+    if (camera.position.distanceToSquared(_targetCamVec) < 0.002) {
+      camera.position.set(tx, ty, tz);
+      controlsRef.current?.update();
+      isTransitioningRef.current = false;
+    }
+  });
+
+  return (
+    <OrbitControls
+      ref={controlsRef}
+      makeDefault
+      enabled={!orbitLocked}
+      target={[0, 2.54, 0]}
+      enablePan={false}
+      enableDamping={!isSoftwareGl}
+      dampingFactor={0.07}
+      minDistance={4.4}
+      maxDistance={15.5}
+      minPolarAngle={0.16}
+      maxPolarAngle={Math.PI / 2 - 0.04}
+      onStart={() => {
+        // Free orbit always takes priority if the user drags manually
+        isTransitioningRef.current = false;
+      }}
+    />
+  );
 };
 
 /**
@@ -218,12 +293,23 @@ export interface DonerSceneProps {
   recordRemaining: number;
   ringPhysicsRef: React.MutableRefObject<RingPhysicsState[]>;
   ringSpeedRatiosRef: React.MutableRefObject<number[]>;
+  ringDriftCorrectionRef: React.MutableRefObject<number[]>;
+  remotePadHighlightRef: React.MutableRefObject<(RemotePadHighlightState | null)[][]>;
+  remoteRingHighlightRef: React.MutableRefObject<(RemoteRingHighlightState | null)[]>;
+  cameraSeatRequest: { seat: PlayerSeat; nonce: number } | null;
   onTogglePlay: () => void;
   onToggleMode: () => void;
   onToggleRecord: () => void;
   onChangeBpm: (bpm: number) => void;
   onTogglePad: (ringIndex: number, stepIndex: number) => void;
   onTogglePlayhead: (playheadIndex: number) => void;
+  onRingSpinBroadcast?: (
+    ringIndex: number,
+    rotation: number,
+    angularVelocity: number,
+    lockedSpeedRatio: number | null,
+    isDragging: boolean,
+  ) => void;
 }
 
 export const DonerScene: React.FC<DonerSceneProps> = ({
@@ -237,12 +323,17 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
   recordRemaining,
   ringPhysicsRef,
   ringSpeedRatiosRef,
+  ringDriftCorrectionRef,
+  remotePadHighlightRef,
+  remoteRingHighlightRef,
+  cameraSeatRequest,
   onTogglePlay,
   onToggleMode,
   onToggleRecord,
   onChangeBpm,
   onTogglePad,
   onTogglePlayhead,
+  onRingSpinBroadcast,
 }) => {
   const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
   const [orbitLocked, setOrbitLocked] = useState(false);
@@ -287,7 +378,7 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
     <div
       ref={containerRef}
       data-testid="doner-canvas-container"
-      className="w-full h-full relative"
+      className="w-full h-full relative touch-none select-none"
     >
       <Canvas
         frameloop={isSoftwareGl ? 'demand' : 'always'}
@@ -318,7 +409,6 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
         }}
       >
         <SoftwareGlPacer active={isSoftwareGl} />
-        <ResponsiveCameraFramer />
         <StudioEnvironment isSoftwareGl={isSoftwareGl} />
 
         {/* Complete DÖNER-1 Hardware Assembly */}
@@ -349,25 +439,22 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
             spinMode={spinMode}
             ringPhysicsRef={ringPhysicsRef}
             ringSpeedRatiosRef={ringSpeedRatiosRef}
+            ringDriftCorrectionRef={ringDriftCorrectionRef}
+            remotePadHighlightRef={remotePadHighlightRef}
+            remoteRingHighlightRef={remoteRingHighlightRef}
             plasticBump={plasticBump}
             brushedSteelMap={brushedSteelMap}
             onTogglePad={onTogglePad}
             onTogglePlayhead={onTogglePlayhead}
             onDragLockChange={setOrbitLocked}
+            onRingSpinBroadcast={onRingSpinBroadcast}
           />
         </group>
 
-        <OrbitControls
-          makeDefault
-          enabled={!orbitLocked}
-          target={[0, 2.54, 0]}
-          enablePan={false}
-          enableDamping={!isSoftwareGl}
-          dampingFactor={0.07}
-          minDistance={4.4}
-          maxDistance={15.5}
-          minPolarAngle={0.16}
-          maxPolarAngle={Math.PI / 2 - 0.04}
+        <CameraSeatRig
+          orbitLocked={orbitLocked}
+          isSoftwareGl={isSoftwareGl}
+          cameraSeatRequest={cameraSeatRequest}
         />
       </Canvas>
     </div>
