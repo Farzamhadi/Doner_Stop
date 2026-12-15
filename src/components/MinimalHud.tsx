@@ -1,5 +1,13 @@
 import React from 'react';
-import { Download, Lock, PanelLeftClose, SlidersHorizontal, Users, X } from 'lucide-react';
+import {
+  Download,
+  Lock,
+  PanelLeftClose,
+  SlidersHorizontal,
+  Users,
+  Volume2,
+  X,
+} from 'lucide-react';
 import { RecordingResult } from '../audio/synthEngine';
 import { MAX_PLAYERS, PLAYER_SEATS } from '../multiplayer/jamProtocol';
 import { JamSessionSnapshot } from '../multiplayer/jamSessionManager';
@@ -11,6 +19,8 @@ export interface MinimalHudProps {
   jamSession: JamSessionSnapshot;
   devPanelOpen: boolean;
   isDevUnlocked: boolean;
+  audioLocked: boolean;
+  onResumeAudio: () => void;
   onOpenJamModal: () => void;
   onToggleDevPanel: () => void;
   onToggleRecord: () => void;
@@ -24,6 +34,8 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
   jamSession,
   devPanelOpen,
   isDevUnlocked,
+  audioLocked,
+  onResumeAudio,
   onOpenJamModal,
   onToggleDevPanel,
   onToggleRecord,
@@ -100,6 +112,18 @@ export const MinimalHud: React.FC<MinimalHudProps> = ({
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
+          )}
+
+          {audioLocked && (
+            <button
+              type="button"
+              data-testid="resume-audio-button"
+              onClick={onResumeAudio}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-[#831420] hover:bg-[#9b1927] text-white border border-[#5d0d16] shadow-sm text-[11px] font-mono-tech font-semibold tracking-wide transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              Tap for Audio
+            </button>
           )}
 
           {/* Compact JAM SESSION (N/4) Pill + 4 Static Player Indicator Dots */}

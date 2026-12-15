@@ -55,6 +55,8 @@ export interface PlayerInfo {
   seat: PlayerSeat;
   peerId: string;
   isHost: boolean;
+  /** Stable per-tab identifier allowing a reconnecting phone to reclaim its exact seat */
+  clientId?: string;
 }
 
 export interface RingSyncSnapshot {
@@ -76,11 +78,25 @@ export interface FullMachineState {
 
 export type JamMessage =
   | {
+      type: 'guest_hello';
+      clientId: string;
+    }
+  | {
+      type: 'guest_pong';
+      sentAt: number;
+    }
+  | {
+      type: 'sync_request';
+    }
+  | {
       type: 'full_sync';
       assignedSeat: PlayerSeat;
       players: PlayerInfo[];
       state: FullMachineState;
       sentAt: number;
+      stateRev: number;
+      /** True when healing drift/missed messages so the guest keeps its current camera */
+      isResync?: boolean;
     }
   | {
       type: 'room_full';
@@ -154,7 +170,55 @@ export type JamMessage =
       isPlaying: boolean;
       bpm: number;
       rings: RingSyncSnapshot[];
+      stateRev: number;
     };
+
+export type RelayableActionMessage = Extract<
+  JamMessage,
+  {
+    type:
+      | 'pad_toggle'
+      | 'ring_spin'
+      | 'playhead_toggle'
+      | 'transport'
+      | 'bpm_change'
+      | 'mode_change'
+      | 'spin_mode_change'
+      | 'preset_sync'
+      | 'sync_speeds';
+  }
+>;
+
+const RELAYABLE_ACTION_TYPES = new Set<string>([
+  'pad_toggle',
+  'ring_spin',
+  'playhead_toggle',
+  'transport',
+  'bpm_change',
+  'mode_change',
+  'spin_mode_change',
+  'preset_sync',
+  'sync_speeds',
+]);
+
+/**
+ * Returns true only for musical/machine action events that the Host should apply
+ * locally and relay to all other connected guests (never control/handshake frames).
+ */
+export function isRelayableActionMessage(msg: JamMessage): msg is RelayableActionMessage {
+  return RELAYABLE_ACTION_TYPES.has(msg.type);
+}
+
+/**
+ * Stamps the Host-verified player seat onto a relayable action message so all 3-4
+ * connected devices see accurate remote touch highlight colors and attribution.
+ */
+export function stampAuthoritativeSeat(
+  msg: RelayableActionMessage,
+  seat: PlayerSeat,
+): RelayableActionMessage {
+  return { ...msg, actorSeat: seat };
+}
 
 export interface RemoteTouchHighlight {
   kind: 'pad' | 'ring';
@@ -227,6 +291,25 @@ export function allocateSeat(occupiedSeats: readonly PlayerSeat[]): PlayerSeat |
     }
   }
   return null;
+}
+
+/**
+ * Allocates a seat for an incoming guest or reclaims their existing seat if the same
+ * tab/phone (`clientId`) is reconnecting after a brief mobile drop, preventing ghost seats
+ * from blocking Players 3 & 4.
+ */
+export function allocateOrReclaimSeat(
+  players: readonly PlayerInfo[],
+  clientId?: string,
+): { seat: PlayerSeat | null; replacedPeerId: string | null } {
+  if (clientId) {
+    const existing = players.find((p) => !p.isHost && p.clientId === clientId);
+    if (existing) {
+      return { seat: existing.seat, replacedPeerId: existing.peerId };
+    }
+  }
+  const seat = allocateSeat(players.map((p) => p.seat));
+  return { seat, replacedPeerId: null };
 }
 
 /**

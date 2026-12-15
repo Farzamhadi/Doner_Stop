@@ -78,6 +78,7 @@ export default function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [recordRemaining, setRecordRemaining] = useState(10.0);
   const [recording, setRecording] = useState<RecordingResult | null>(null);
+  const [audioRunning, setAudioRunning] = useState<boolean>(() => synthEngine.isAudioRunning());
 
   // Multiplayer Jam Session state
   const [jamModalOpen, setJamModalOpen] = useState(false);
@@ -165,7 +166,9 @@ export default function App() {
             };
             ringDriftCorrectionRef.current[i] = 0;
           }
-          requestSeatCamera(assignedSeat);
+          if (!msg.isResync) {
+            requestSeatCamera(assignedSeat);
+          }
           break;
         }
 
@@ -344,6 +347,11 @@ export default function App() {
     };
   }, [requestSeatCamera]);
 
+  // Track Web Audio running state so mobile devices show a 1-tap unlock prompt if interrupted/locked
+  useEffect(() => {
+    return synthEngine.subscribeAudioState(setAudioRunning);
+  }, []);
+
   // Revoke old recording blob URLs on unmount or replacement
   useEffect(() => {
     return () => {
@@ -352,6 +360,16 @@ export default function App() {
       }
     };
   }, [recording]);
+
+  const handleResumeAudio = useCallback(() => {
+    synthEngine.unlockFromUserGesture();
+    synthEngine.playMechanicalClick(920, 0.045);
+  }, []);
+
+  const handleRequestResync = useCallback(() => {
+    synthEngine.unlockFromUserGesture();
+    jamManagerRef.current?.requestResync();
+  }, []);
 
   const handleCreateJamRoom = useCallback(() => {
     jamManagerRef.current?.createRoom();
@@ -372,7 +390,7 @@ export default function App() {
   }, []);
 
   const handleTogglePlay = useCallback(() => {
-    synthEngine.ensureContext();
+    synthEngine.unlockFromUserGesture();
     synthEngine.playMechanicalClick(840, 0.06);
     const next = !stateRef.current.isPlaying;
     if (next) {
@@ -525,7 +543,7 @@ export default function App() {
   }, []);
 
   const handleTogglePad = useCallback((ringIndex: number, stepIndex: number) => {
-    synthEngine.ensureContext();
+    synthEngine.unlockFromUserGesture();
     const nowActive = !stateRef.current.pads[ringIndex][stepIndex];
     setPads((prev) => {
       const next = prev.map((row) => [...row]);
@@ -801,6 +819,7 @@ export default function App() {
       data-jam-players={jamSession.players.length}
       data-jam-seat={jamSession.localSeat}
       data-jam-room={jamSession.roomCode ?? ''}
+      data-audio-running={audioRunning ? 'true' : 'false'}
     >
       <DonerScene
         pads={pads}
@@ -834,6 +853,8 @@ export default function App() {
         jamSession={jamSession}
         devPanelOpen={devPanelOpen}
         isDevUnlocked={isDevUnlocked}
+        audioLocked={isPlaying && !audioRunning}
+        onResumeAudio={handleResumeAudio}
         onOpenJamModal={() => setJamModalOpen(true)}
         onToggleDevPanel={handleToggleDevPanel}
         onToggleRecord={handleToggleRecord}
@@ -892,6 +913,7 @@ export default function App() {
         onCreateRoom={handleCreateJamRoom}
         onJoinRoom={handleJoinJamRoom}
         onLeaveRoom={handleLeaveJamRoom}
+        onResync={handleRequestResync}
         onFocusSeatCamera={(seat) => {
           requestSeatCamera(seat);
           setJamModalOpen(false);

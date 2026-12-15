@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, LogOut, Radio, Users, X } from 'lucide-react';
+import { Check, Copy, LogOut, Radio, RefreshCw, Users, X } from 'lucide-react';
 import {
   buildInviteLink,
   MAX_PLAYERS,
@@ -16,6 +16,7 @@ export interface JamSessionModalProps {
   onCreateRoom: () => void;
   onJoinRoom: (code: string) => void;
   onLeaveRoom: () => void;
+  onResync?: () => void;
   onFocusSeatCamera: (seat: PlayerSeat) => void;
 }
 
@@ -26,6 +27,7 @@ export const JamSessionModal: React.FC<JamSessionModalProps> = ({
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
+  onResync,
   onFocusSeatCamera,
 }) => {
   const [joinCode, setJoinCode] = useState('');
@@ -133,7 +135,9 @@ export const JamSessionModal: React.FC<JamSessionModalProps> = ({
                       ? 'Live Sync'
                       : session.status === 'creating'
                         ? 'Opening...'
-                        : 'Connecting...'}
+                        : session.status === 'reconnecting'
+                          ? 'Reconnecting...'
+                          : 'Connecting...'}
                   </p>
                   <p
                     data-testid="jam-room-code"
@@ -171,14 +175,26 @@ export const JamSessionModal: React.FC<JamSessionModalProps> = ({
                     Player {session.localSeat + 1} ({PLAYER_SEATS[session.localSeat].colorName})
                   </strong>
                 </span>
-                <button
-                  type="button"
-                  onClick={onLeaveRoom}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#991b1b] hover:bg-[#e53935]/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  Leave Room
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {session.role === 'guest' && session.status === 'connected' && onResync && (
+                    <button
+                      type="button"
+                      onClick={onResync}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#3b3730] hover:bg-[#1e1d1a]/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                      Resync
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onLeaveRoom}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#991b1b] hover:bg-[#e53935]/10 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    Leave Room
+                  </button>
+                </div>
               </div>
             </div>
           ) : (

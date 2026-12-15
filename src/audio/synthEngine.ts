@@ -81,6 +81,9 @@ const VOWEL_FORMANTS: readonly FormantProfile[] = [
   { f1: 540, f2: 1680, f3: 2600 }, // Eh
 ];
 
+const MAX_ACTIVE_VOICES = 28;
+const MIN_RING_RETRIGGER_MS = 22;
+
 class DonerSynthEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -97,6 +100,16 @@ class DonerSynthEngine {
   private noiseBuffer: AudioBuffer | null = null;
   private levelBuffer = new Uint8Array(32);
 
+  // Mobile stability: active voice count, per-ring retrigger guard, lifecycle recovery, stall detector
+  private activeVoiceCount = 0;
+  private lastRingTriggerMs: number[] = new Array(NUM_RINGS).fill(0);
+  private lifecycleListenersInstalled = false;
+  private resumeInFlight = false;
+  private lastAudioTimeSample = -1;
+  private lastAudioTimeWallMs = 0;
+  private lastStallRecoverMs = 0;
+  private audioStateListeners = new Set<(running: boolean) => void>();
+
   // Portamento pitch memory for Ring 1 Theremin / Human Voice Formant synth
   private lastThereminFreq: number | null = null;
 
@@ -108,8 +121,143 @@ class DonerSynthEngine {
   private isRecordingFlag = false;
   private activeOnComplete: ((result: RecordingResult | null) => void) | null = null;
 
+  private notifyAudioState(): void {
+    const running = this.isAudioRunning();
+    for (const listener of this.audioStateListeners) {
+      listener(running);
+    }
+  }
+
+  public isAudioRunning(): boolean {
+    return this.ctx !== null && this.ctx.state === 'running';
+  }
+
+  public subscribeAudioState(listener: (running: boolean) => void): () => void {
+    this.audioStateListeners.add(listener);
+    listener(this.isAudioRunning());
+    return () => {
+      this.audioStateListeners.delete(listener);
+    };
+  }
+
+  private installLifecycleListeners(): void {
+    if (this.lifecycleListenersInstalled || typeof window === 'undefined') return;
+    this.lifecycleListenersInstalled = true;
+
+    const unlockOnGesture = () => {
+      if (!this.ctx) return;
+      if ((this.ctx.state as string) === 'closed') {
+        this.resetClosedContext();
+        this.ensureContext();
+        return;
+      }
+      if (this.ctx.state !== 'running') {
+        this.attemptResume(true);
+      }
+    };
+
+    const resumeOnForeground = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!this.ctx) return;
+      if ((this.ctx.state as string) === 'closed') {
+        this.resetClosedContext();
+        this.ensureContext();
+        return;
+      }
+      if (this.ctx.state !== 'running') {
+        this.attemptResume(false);
+      }
+    };
+
+    window.addEventListener('pointerdown', unlockOnGesture, { capture: true, passive: true });
+    window.addEventListener('touchstart', unlockOnGesture, { capture: true, passive: true });
+    window.addEventListener('click', unlockOnGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { capture: true, passive: true });
+    window.addEventListener('pageshow', resumeOnForeground);
+    window.addEventListener('focus', resumeOnForeground);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', resumeOnForeground);
+    }
+  }
+
+  private resetClosedContext(): void {
+    this.ctx = null;
+    this.masterGain = null;
+    this.compressor = null;
+    this.reverbNode = null;
+    this.reverbSend = null;
+    this.ringDryGains = [];
+    this.ringWetGains = [];
+    this.mediaDest = null;
+    this.analyser = null;
+    this.noiseBuffer = null;
+    this.activeVoiceCount = 0;
+    this.lastAudioTimeSample = -1;
+    this.lastAudioTimeWallMs = 0;
+  }
+
+  private playSilentUnlockPulse(ctx: AudioContext): void {
+    try {
+      const buf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.onended = () => {
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+      src.start(0);
+    } catch {
+      // ignore unlock pulse error
+    }
+  }
+
+  private attemptResume(fromUserGesture: boolean): void {
+    const ctx = this.ctx;
+    if (!ctx || this.resumeInFlight) return;
+    if ((ctx.state as string) === 'closed') {
+      this.resetClosedContext();
+      return;
+    }
+    this.resumeInFlight = true;
+    ctx
+      .resume()
+      .then(() => {
+        if (fromUserGesture && this.ctx === ctx) {
+          this.playSilentUnlockPulse(ctx);
+        }
+      })
+      .catch(() => {
+        // Autoplay policy will unlock on next user pointer/touch gesture
+      })
+      .finally(() => {
+        this.resumeInFlight = false;
+        this.notifyAudioState();
+      });
+  }
+
+  public unlockFromUserGesture(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (ctx.state !== 'running') {
+      this.attemptResume(true);
+    } else {
+      this.playSilentUnlockPulse(ctx);
+      this.notifyAudioState();
+    }
+  }
+
   public ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
+    this.installLifecycleListeners();
+
+    if (this.ctx && (this.ctx.state as string) === 'closed') {
+      this.resetClosedContext();
+    }
+
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -170,14 +318,80 @@ class DonerSynthEngine {
       this.mediaDest = mediaDest;
       this.analyser = analyser;
       this.noiseBuffer = this.createNoiseBuffer(ctx);
+      this.lastAudioTimeSample = ctx.currentTime;
+      this.lastAudioTimeWallMs = performance.now();
+
+      ctx.addEventListener('statechange', () => {
+        if (this.ctx !== ctx) return;
+        this.notifyAudioState();
+        // iOS Safari transitions to 'interrupted' on notifications/WebRTC/lock; auto-resume when visible
+        if (
+          ctx.state !== 'running' &&
+          (ctx.state as string) !== 'closed' &&
+          (typeof document === 'undefined' || document.visibilityState === 'visible')
+        ) {
+          this.attemptResume(false);
+        }
+      });
+      this.notifyAudioState();
     }
 
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {
-        // Autoplay policy will unlock on first user pointer interaction
-      });
+    // Handle BOTH 'suspended' and iOS Safari's 'interrupted' state
+    if (this.ctx.state !== 'running') {
+      this.attemptResume(false);
+    } else {
+      // Detect rare mobile WebRTC/WebAudio render-thread clock stall (currentTime frozen while 'running')
+      const wallNow = performance.now();
+      const ct = this.ctx.currentTime;
+      if (this.lastAudioTimeSample >= 0 && Math.abs(ct - this.lastAudioTimeSample) < 1e-6) {
+        if (wallNow - this.lastAudioTimeWallMs > 1800 && wallNow - this.lastStallRecoverMs > 4000) {
+          this.lastStallRecoverMs = wallNow;
+          const stalledCtx = this.ctx;
+          stalledCtx
+            .suspend()
+            .then(() => stalledCtx.resume())
+            .catch(() => {
+              // ignore; next gesture will resume
+            });
+        }
+      } else {
+        this.lastAudioTimeSample = ct;
+        this.lastAudioTimeWallMs = wallNow;
+      }
     }
     return this.ctx;
+  }
+
+  /**
+   * Explicitly disconnects all temporary AudioNodes once a voice finishes so mobile
+   * Safari/Chrome Web Audio graphs never leak memory or stall after extended sessions.
+   */
+  private registerVoiceCleanup(
+    primarySource: AudioScheduledSourceNode,
+    nodesToDisconnect: AudioNode[],
+    maxLifetimeMs: number,
+  ): void {
+    this.activeVoiceCount += 1;
+    let cleaned = false;
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.activeVoiceCount = Math.max(0, this.activeVoiceCount - 1);
+      for (const node of nodesToDisconnect) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore already-disconnected node
+        }
+      }
+    };
+
+    primarySource.onended = cleanup;
+    // Fallback timer in case a mobile browser interrupts AudioContext and skips onended
+    if (typeof window !== 'undefined') {
+      window.setTimeout(cleanup, Math.ceil(maxLifetimeMs) + 350);
+    }
   }
 
   public setRingVolume(ringIndex: number, volume: number): void {
@@ -257,6 +471,14 @@ class DonerSynthEngine {
 
     osc.connect(gain);
     gain.connect(this.compressor);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     osc.start(now);
     osc.stop(now + 0.025);
   }
@@ -273,7 +495,14 @@ class DonerSynthEngine {
   ): void {
     const ctx = this.ensureContext();
     if (!ctx || ringIndex < 0 || ringIndex >= NUM_RINGS) return;
+    if (ctx.state !== 'running') return;
     if (this.ringMutes[ringIndex] || this.ringVolumes[ringIndex] <= 0.001) return;
+
+    // Prevent mobile DSP overload from rapid spin bursts or multi-player trigger storms
+    const wallNow = performance.now();
+    if (wallNow - this.lastRingTriggerMs[ringIndex] < MIN_RING_RETRIGGER_MS) return;
+    if (this.activeVoiceCount >= MAX_ACTIVE_VOICES) return;
+    this.lastRingTriggerMs[ringIndex] = wallNow;
 
     const dryBus = this.ringDryGains[ringIndex];
     const wetBus = this.ringWetGains[ringIndex];
@@ -399,6 +628,33 @@ class DonerSynthEngine {
     knockEnv.gain.exponentialRampToValueAtTime(0.0008, now + 0.022);
     knockOsc.connect(knockEnv);
 
+    const barOut = ctx.createGain();
+    barOut.gain.value = 1.0;
+
+    fundEnv.connect(barOut);
+    over4Env.connect(barOut);
+    over3Env.connect(barOut);
+    knockEnv.connect(barOut);
+
+    const revAmt = ctx.createGain();
+    revAmt.gain.value = 0.28 + (4 - ringIndex) * 0.04;
+
+    const nodesToClean: AudioNode[] = [
+      fundSine,
+      fundTri,
+      triFilter,
+      triGain,
+      fundEnv,
+      over4,
+      over4Env,
+      over3,
+      over3Env,
+      knockOsc,
+      knockEnv,
+      barOut,
+      revAmt,
+    ];
+
     if (this.noiseBuffer) {
       const malletNoise = ctx.createBufferSource();
       malletNoise.buffer = this.noiseBuffer;
@@ -414,24 +670,16 @@ class DonerSynthEngine {
       nEnv.connect(dryBus);
       malletNoise.start(now);
       malletNoise.stop(now + 0.025);
+      nodesToClean.push(malletNoise, bp, nEnv);
     }
-
-    // Mix bar voices to dry + subtle warm wooden hall reverb
-    const barOut = ctx.createGain();
-    barOut.gain.value = 1.0;
-    const revAmt = ctx.createGain();
-    revAmt.gain.value = 0.42;
-
-    fundEnv.connect(barOut);
-    over4Env.connect(barOut);
-    over3Env.connect(barOut);
-    knockEnv.connect(barOut);
 
     barOut.connect(dryBus);
     barOut.connect(revAmt);
     revAmt.connect(wetBus);
 
     const stopTime = now + decaySec + 0.04;
+    this.registerVoiceCleanup(fundSine, nodesToClean, (decaySec + 0.05) * 1000);
+
     fundSine.start(now);
     fundTri.start(now);
     over4.start(now);
@@ -486,6 +734,8 @@ class DonerSynthEngine {
       env.connect(dryBus);
       thumpEnv.connect(dryBus);
 
+      this.registerVoiceCleanup(osc, [osc, env, thump, thumpEnv], 560);
+
       osc.start(now);
       thump.start(now);
       osc.stop(now + 0.52);
@@ -504,8 +754,10 @@ class DonerSynthEngine {
       bodyGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.14);
       body.connect(bodyGain);
       bodyGain.connect(dryBus);
-      body.start(now);
-      body.stop(now + 0.16);
+
+      const nodesToClean: AudioNode[] = [body, bodyGain];
+      let primarySource: AudioScheduledSourceNode = body;
+      let maxLifetimeMs = 190;
 
       if (this.noiseBuffer) {
         const noise = ctx.createBufferSource();
@@ -531,9 +783,17 @@ class DonerSynthEngine {
         env.connect(revSend);
         revSend.connect(wetBus);
 
+        nodesToClean.push(noise, bp, env, revSend);
+        primarySource = noise;
+        maxLifetimeMs = 360;
+
         noise.start(now);
         noise.stop(now + 0.32);
       }
+
+      this.registerVoiceCleanup(primarySource, nodesToClean, maxLifetimeMs);
+      body.start(now);
+      body.stop(now + 0.16);
       return;
     }
 
@@ -561,6 +821,8 @@ class DonerSynthEngine {
       env.connect(dryBus);
       env.connect(revSend);
       revSend.connect(wetBus);
+
+      this.registerVoiceCleanup(osc, [osc, bp, env, revSend], 100);
 
       osc.start(now);
       osc.stop(now + 0.065);
@@ -595,6 +857,8 @@ class DonerSynthEngine {
       env.connect(dryBus);
       env.connect(revSend);
       revSend.connect(wetBus);
+
+      this.registerVoiceCleanup(noise, [noise, hp, bp, env, revSend], 240);
 
       noise.start(now);
       noise.stop(now + 0.2);
@@ -654,6 +918,12 @@ class DonerSynthEngine {
     env.connect(revSend);
     revSend.connect(wetBus);
 
+    this.registerVoiceCleanup(
+      sub,
+      [sub, saw, tri, filter, sawMix, triMix, env, revSend],
+      760,
+    );
+
     sub.start(now);
     saw.start(now);
     tri.start(now);
@@ -684,6 +954,12 @@ class DonerSynthEngine {
     filter.frequency.linearRampToValueAtTime(1450 * Math.min(1.25, velocity), now + 0.36);
     filter.frequency.exponentialRampToValueAtTime(480, now + 1.48);
 
+    const revSend = ctx.createGain();
+    revSend.gain.value = 0.85;
+
+    const nodesToClean: AudioNode[] = [padSum, filter, revSend];
+    let primaryOsc: OscillatorNode | null = null;
+
     // Subtle stereo chorus spread across the 3 diatonic voicing notes
     const pans = [-0.48, 0.48, 0.0];
     const detunes = [-5.5, 5.5, 2.0];
@@ -702,6 +978,9 @@ class DonerSynthEngine {
       const voiceGain = ctx.createGain();
       voiceGain.gain.value = idx === 0 ? 0.42 : 0.3;
 
+      nodesToClean.push(oscA, oscB, voiceGain);
+      if (!primaryOsc) primaryOsc = oscA;
+
       if (typeof ctx.createStereoPanner === 'function') {
         const panner = ctx.createStereoPanner();
         panner.pan.value = pans[idx];
@@ -709,6 +988,7 @@ class DonerSynthEngine {
         oscB.connect(voiceGain);
         voiceGain.connect(panner);
         panner.connect(filter);
+        nodesToClean.push(panner);
       } else {
         oscA.connect(voiceGain);
         oscB.connect(voiceGain);
@@ -721,13 +1001,14 @@ class DonerSynthEngine {
       oscB.stop(now + 1.62);
     });
 
-    const revSend = ctx.createGain();
-    revSend.gain.value = 0.85;
-
     filter.connect(padSum);
     padSum.connect(dryBus);
     padSum.connect(revSend);
     revSend.connect(wetBus);
+
+    if (primaryOsc) {
+      this.registerVoiceCleanup(primaryOsc, nodesToClean, 1680);
+    }
   }
 
   // Ring 2 — Expressive Plucked / Analog Lead Synth (Db Lydian: Db4..Db5)
@@ -771,6 +1052,8 @@ class DonerSynthEngine {
     env.connect(dryBus);
     env.connect(revSend);
     revSend.connect(wetBus);
+
+    this.registerVoiceCleanup(osc1, [osc1, osc2, filter, env, revSend], 640);
 
     osc1.start(now);
     osc2.start(now);
@@ -819,6 +1102,14 @@ class DonerSynthEngine {
     const formantSum = ctx.createGain();
     formantSum.gain.value = 1.0;
 
+    const nodesToClean: AudioNode[] = [
+      carrierSaw,
+      carrierSine,
+      vibrato,
+      vibGain,
+      formantSum,
+    ];
+
     const formants: Array<{ freq: number; q: number; gain: number }> = [
       { freq: vowel.f1, q: 5.0, gain: 0.95 },
       { freq: vowel.f2, q: 6.2, gain: 0.72 },
@@ -835,6 +1126,7 @@ class DonerSynthEngine {
       carrierSaw.connect(bp);
       bp.connect(fg);
       fg.connect(formantSum);
+      nodesToClean.push(bp, fg);
     }
 
     // Pure theremin sine shimmer blended gently with vocal formants
@@ -851,10 +1143,14 @@ class DonerSynthEngine {
     const revSend = ctx.createGain();
     revSend.gain.value = 0.82;
 
+    nodesToClean.push(sineBlend, env, revSend);
+
     formantSum.connect(env);
     env.connect(dryBus);
     env.connect(revSend);
     revSend.connect(wetBus);
+
+    this.registerVoiceCleanup(carrierSaw, nodesToClean, 1020);
 
     carrierSaw.start(now);
     carrierSine.start(now);
