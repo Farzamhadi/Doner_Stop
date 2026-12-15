@@ -449,7 +449,7 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
     >
       <Canvas
         frameloop={isSoftwareGl ? 'demand' : 'always'}
-        shadows={!isSoftwareGl}
+        shadows={isSoftwareGl ? false : 'percentage'}
         dpr={isSoftwareGl ? 1 : [1, 2]}
         camera={{
           position: [-3.65, 5.1, 8.85],
