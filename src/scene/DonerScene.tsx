@@ -3,8 +3,14 @@ import * as THREE from 'three';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { AudioMode, RingPhysicsState, SpinPhysicsMode } from '../engine/sequencerMath';
+import {
+  AudioMode,
+  computeSplitScreenViewOffset,
+  RingPhysicsState,
+  SpinPhysicsMode,
+} from '../engine/sequencerMath';
 import { getSeatCameraPosition, PlayerSeat } from '../multiplayer/jamProtocol';
+import { getDevSidebarWidthPx } from '../components/DevPanel';
 import { BaseUnit } from './BaseUnit';
 import {
   RemotePadHighlightState,
@@ -107,8 +113,9 @@ const _targetCamVec = new THREE.Vector3();
 const CameraSeatRig: React.FC<{
   orbitLocked: boolean;
   isSoftwareGl: boolean;
+  devPanelOpen: boolean;
   cameraSeatRequest: { seat: PlayerSeat; nonce: number } | null;
-}> = ({ orbitLocked, isSoftwareGl, cameraSeatRequest }) => {
+}> = ({ orbitLocked, isSoftwareGl, devPanelOpen, cameraSeatRequest }) => {
   const { camera, size, invalidate } = useThree();
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   const currentSeatRef = useRef<PlayerSeat>(0);
@@ -116,7 +123,22 @@ const CameraSeatRig: React.FC<{
   const isTransitioningRef = useRef(false);
   const targetPosRef = useRef<[number, number, number]>([-3.65, 5.1, 8.85]);
 
-  // Reframe cleanly on portrait <-> landscape resize
+  // Smooth split-screen camera frustum offset (centers 3D hardware in right half when Dev Panel opens)
+  const currentOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const targetOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const applyCameraOffset = (ox: number, oy: number, w: number, h: number) => {
+    const persp = camera as THREE.PerspectiveCamera;
+    if (typeof persp.setViewOffset !== 'function') return;
+    if (Math.abs(ox) < 0.2 && Math.abs(oy) < 0.2) {
+      persp.clearViewOffset();
+    } else {
+      persp.setViewOffset(w, h, ox, oy, w, h);
+    }
+    persp.updateProjectionMatrix();
+  };
+
+  // Reframe cleanly on portrait <-> landscape resize only (never resets manual orbit when toggling Dev Panel)
   useEffect(() => {
     const isPortrait = size.width / Math.max(1, size.height) < 0.78;
     const pos = getSeatCameraPosition(currentSeatRef.current, isPortrait);
@@ -131,6 +153,31 @@ const CameraSeatRig: React.FC<{
     camera.updateProjectionMatrix();
     controlsRef.current?.update();
   }, [camera, size.width, size.height]);
+
+  // Update split-screen frustum offset whenever Dev Panel opens/closes or viewport resizes
+  useEffect(() => {
+    const sidebarPx = getDevSidebarWidthPx(size.width);
+    const nextOffset = computeSplitScreenViewOffset(
+      size.width,
+      size.height,
+      sidebarPx,
+      devPanelOpen,
+    );
+    targetOffsetRef.current = { x: nextOffset.offsetX, y: nextOffset.offsetY };
+
+    if (isSoftwareGl) {
+      currentOffsetRef.current = { x: nextOffset.offsetX, y: nextOffset.offsetY };
+      applyCameraOffset(nextOffset.offsetX, nextOffset.offsetY, size.width, size.height);
+    } else {
+      applyCameraOffset(
+        currentOffsetRef.current.x,
+        currentOffsetRef.current.y,
+        size.width,
+        size.height,
+      );
+    }
+    invalidate();
+  }, [camera, size.width, size.height, devPanelOpen, isSoftwareGl, invalidate]);
 
   // Smooth glide when switching to a player seat's 90-degree cardinal perspective
   useEffect(() => {
@@ -155,19 +202,37 @@ const CameraSeatRig: React.FC<{
   }, [cameraSeatRequest, camera, size.width, size.height, isSoftwareGl, invalidate]);
 
   useFrame((_, delta) => {
-    if (!isTransitioningRef.current) return;
     const dt = Math.min(delta, 0.08);
-    const [tx, ty, tz] = targetPosRef.current;
-    camera.position.x = THREE.MathUtils.damp(camera.position.x, tx, 6.5, dt);
-    camera.position.y = THREE.MathUtils.damp(camera.position.y, ty, 6.5, dt);
-    camera.position.z = THREE.MathUtils.damp(camera.position.z, tz, 6.5, dt);
-    controlsRef.current?.update();
 
-    _targetCamVec.set(tx, ty, tz);
-    if (camera.position.distanceToSquared(_targetCamVec) < 0.002) {
-      camera.position.set(tx, ty, tz);
+    // 1. Smoothly glide camera seat position
+    if (isTransitioningRef.current) {
+      const [tx, ty, tz] = targetPosRef.current;
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, tx, 6.5, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, ty, 6.5, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, tz, 6.5, dt);
       controlsRef.current?.update();
-      isTransitioningRef.current = false;
+
+      _targetCamVec.set(tx, ty, tz);
+      if (camera.position.distanceToSquared(_targetCamVec) < 0.002) {
+        camera.position.set(tx, ty, tz);
+        controlsRef.current?.update();
+        isTransitioningRef.current = false;
+      }
+    }
+
+    // 2. Smoothly glide split-screen frustum offset between centered and right-pane framing
+    const curOff = currentOffsetRef.current;
+    const tgtOff = targetOffsetRef.current;
+    const dx = tgtOff.x - curOff.x;
+    const dy = tgtOff.y - curOff.y;
+    if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) {
+      curOff.x = THREE.MathUtils.damp(curOff.x, tgtOff.x, 8.5, dt);
+      curOff.y = THREE.MathUtils.damp(curOff.y, tgtOff.y, 8.5, dt);
+      if (Math.abs(tgtOff.x - curOff.x) <= 0.2 && Math.abs(tgtOff.y - curOff.y) <= 0.2) {
+        curOff.x = tgtOff.x;
+        curOff.y = tgtOff.y;
+      }
+      applyCameraOffset(curOff.x, curOff.y, size.width, size.height);
     }
   });
 
@@ -291,6 +356,7 @@ export interface DonerSceneProps {
   spinMode: SpinPhysicsMode;
   isRecording: boolean;
   recordRemaining: number;
+  devPanelOpen: boolean;
   ringPhysicsRef: React.MutableRefObject<RingPhysicsState[]>;
   ringSpeedRatiosRef: React.MutableRefObject<number[]>;
   ringDriftCorrectionRef: React.MutableRefObject<number[]>;
@@ -321,6 +387,7 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
   spinMode,
   isRecording,
   recordRemaining,
+  devPanelOpen,
   ringPhysicsRef,
   ringSpeedRatiosRef,
   ringDriftCorrectionRef,
@@ -454,6 +521,7 @@ export const DonerScene: React.FC<DonerSceneProps> = ({
         <CameraSeatRig
           orbitLocked={orbitLocked}
           isSoftwareGl={isSoftwareGl}
+          devPanelOpen={devPanelOpen}
           cameraSeatRequest={cameraSeatRequest}
         />
       </Canvas>

@@ -187,54 +187,46 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Generates clean minimalist front-face hardware trim artwork (no text)
- * matching Dieter Rams industrial aesthetic.
+ * Generates a fine procedural metallic-flake micro-texture for the Persian Deep Red chassis.
  */
-export function createFrontPanelDecalTexture(): THREE.CanvasTexture {
-  const w = 1024;
-  const h = 480;
+export function createMetallicFlakeBumpTexture(): THREE.CanvasTexture {
+  const size = 256;
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  canvas.width = size;
+  canvas.height = size;
   const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
 
-  ctx.clearRect(0, 0, w, h);
+  let seed = 8821;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
 
-  // Subtle recessed border frame
-  ctx.strokeStyle = 'rgba(42, 39, 34, 0.16)';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.roundRect(20, 18, w - 40, h - 36, 18);
-  ctx.stroke();
-
-  // Audio jack section hairline bracket (bottom-right, no text)
-  ctx.strokeStyle = '#3f3b34';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(604, 344);
-  ctx.lineTo(604, 332);
-  ctx.lineTo(796, 332);
-  ctx.lineTo(796, 344);
-  ctx.stroke();
-
-  // Minimalist headphone icon above 3rd right jack
-  ctx.strokeStyle = '#322f2a';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(872, 336, 13, Math.PI, 0);
-  ctx.stroke();
-  ctx.fillStyle = '#322f2a';
-  ctx.fillRect(856, 334, 6, 14);
-  ctx.fillRect(882, 334, 6, 14);
+  for (let i = 0; i < size * size; i++) {
+    // Subtle metallic paint flake sparkle micro-variation
+    const sparkle = rand() > 0.91 ? 26 : 0;
+    const v = Math.min(255, Math.floor(122 + (rand() - 0.5) * 24 + sparkle));
+    const idx = i * 4;
+    data[idx] = v;
+    data[idx + 1] = v;
+    data[idx + 2] = v;
+    data[idx + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
 
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(8, 8);
   tex.needsUpdate = true;
   return tex;
 }
 
 /**
- * Generates clean minimalist top-deck framing & playhead alignment chevron (no text).
+ * Generates clean minimalist top-deck framing & playhead alignment chevron (no text),
+ * calibrated to read crisply against the Metallic Persian Deep Red chassis.
  */
 export function createTopDeckDecalTexture(): THREE.CanvasTexture {
   const size = 1024;
@@ -245,15 +237,15 @@ export function createTopDeckDecalTexture(): THREE.CanvasTexture {
 
   ctx.clearRect(0, 0, size, size);
 
-  // Subtle inset architectural deck frame line
-  ctx.strokeStyle = 'rgba(42, 39, 34, 0.14)';
+  // Subtle inset architectural deck frame line in warm champagne silver
+  ctx.strokeStyle = 'rgba(255, 232, 224, 0.22)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.roundRect(36, 36, size - 72, size - 72, 34);
   ctx.stroke();
 
   // Front Playhead 0° Alignment Chevron at center-front (0, +1.12)
-  ctx.fillStyle = '#d93829';
+  ctx.fillStyle = '#f4eee6';
   ctx.beginPath();
   ctx.moveTo(512, 956);
   ctx.lineTo(494, 984);
@@ -312,7 +304,7 @@ export function drawOledCanvas(ctx: CanvasRenderingContext2D, state: OledDrawSta
     ctx.textAlign = 'right';
     ctx.fillStyle = '#d8f3ff';
     ctx.font = '600 22px "IBM Plex Mono", monospace';
-    ctx.fillText(state.audioMode === 1 ? 'DRUMS' : 'D MIN', w - 20, 35);
+    ctx.fillText(state.audioMode === 1 ? 'AMADINDA' : 'HARMONIC', w - 20, 35);
 
     // Big crisp live countdown
     ctx.textAlign = 'center';
@@ -340,7 +332,7 @@ export function drawOledCanvas(ctx: CanvasRenderingContext2D, state: OledDrawSta
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#cdeaff';
-  ctx.fillText(state.audioMode === 1 ? 'M1:DRUM' : 'M2:DMIN', w - 18, 16);
+  ctx.fillText(state.audioMode === 1 ? 'M1:MRMB' : 'M2:HARM', w - 18, 16);
 
   // Subtle hairline rule
   ctx.fillStyle = 'rgba(145, 195, 225, 0.22)';

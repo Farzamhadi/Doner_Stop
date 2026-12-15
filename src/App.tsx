@@ -10,6 +10,8 @@ import {
   MAX_BPM,
   MIN_BPM,
   NUM_RINGS,
+  resetRingPhysicsToOrigin,
+  resetSingleRingToOrigin,
   RingPhysicsState,
   SEQUENCER_PRESETS,
   SpinPhysicsMode,
@@ -31,6 +33,7 @@ import { DonerScene } from './scene/DonerScene';
 import { RemotePadHighlightState, RemoteRingHighlightState } from './scene/SequencerStack';
 import { MinimalHud } from './components/MinimalHud';
 import { JamSessionModal } from './components/JamSessionModal';
+import { DevPanel, DevPasscodeModal } from './components/DevPanel';
 
 function snapshotRings(rings: RingPhysicsState[]): RingSyncSnapshot[] {
   return rings.map((r) => ({
@@ -41,18 +44,35 @@ function snapshotRings(rings: RingPhysicsState[]): RingSyncSnapshot[] {
 }
 
 export default function App() {
-  const initialPreset = SEQUENCER_PRESETS[0];
-
-  const [presetIndex, setPresetIndex] = useState(0);
-  const [presetLabel, setPresetLabel] = useState(initialPreset.name);
-  const [pads, setPads] = useState<boolean[][]>(() => clonePads(initialPreset.pads));
+  // Startup Defaults: 40 BPM, all 80 pads cleared/OFF, Mode_1 (Marimba / Amadinda), Dev Panel hidden
+  const [presetIndex, setPresetIndex] = useState(-1);
+  const [presetLabel, setPresetLabel] = useState('Empty');
+  const [pads, setPads] = useState<boolean[][]>(() => createEmptyPads());
   const [playheads, setPlayheads] = useState<[boolean, boolean, boolean, boolean]>([
-    ...initialPreset.playheads,
+    true,
+    false,
+    false,
+    false,
   ]);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [bpm, setBpm] = useState<number>(initialPreset.bpm || DEFAULT_BPM);
-  const [audioMode, setAudioMode] = useState<AudioMode>(initialPreset.mode);
+  const [bpm, setBpm] = useState<number>(DEFAULT_BPM);
+  const [audioMode, setAudioMode] = useState<AudioMode>(1);
   const [spinMode, setSpinMode] = useState<SpinPhysicsMode>('lock');
+
+  // Individual ring mixer state (Dev Panel)
+  const [ringVolumes, setRingVolumes] = useState<number[]>([1, 1, 1, 1, 1]);
+  const [ringMutes, setRingMutes] = useState<boolean[]>([false, false, false, false, false]);
+
+  // Passcode-locked Dev Panel state (hidden by default; unlocks once per session via sessionStorage)
+  const [isDevUnlocked, setIsDevUnlocked] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem('doner1_dev_unlocked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [devPasscodeOpen, setDevPasscodeOpen] = useState(false);
+  const [devPanelOpen, setDevPanelOpen] = useState(false);
 
   // 10-second loop recorder state
   const [isRecording, setIsRecording] = useState(false);
@@ -151,7 +171,12 @@ export default function App() {
 
         case 'pad_toggle': {
           const { ringIndex, stepIndex, active, actorSeat } = msg;
-          if (ringIndex < 0 || ringIndex >= NUM_RINGS || stepIndex < 0 || stepIndex >= STEPS_PER_RING) {
+          if (
+            ringIndex < 0 ||
+            ringIndex >= NUM_RINGS ||
+            stepIndex < 0 ||
+            stepIndex >= STEPS_PER_RING
+          ) {
             return;
           }
           setPads((prev) => {
@@ -253,12 +278,10 @@ export default function App() {
             const snap = msg.rings[i];
             const localRing = ringPhysicsRef.current[i];
             if (!snap || localRing.isDragging) continue;
+            localRing.rotation = snap.rotation;
             localRing.lockedSpeedRatio = null;
             localRing.angularVelocity = snap.angularVelocity;
-            ringDriftCorrectionRef.current[i] = computeAngularDriftDelta(
-              localRing.rotation,
-              snap.rotation,
-            );
+            ringDriftCorrectionRef.current[i] = 0;
           }
           break;
         }
@@ -279,7 +302,6 @@ export default function App() {
             const delta = computeAngularDriftDelta(local.rotation, targetRotation);
             ringDriftCorrectionRef.current[i] = delta;
             local.lockedSpeedRatio = remote.lockedSpeedRatio;
-            // Gently align angular velocity if not actively spun locally
             local.angularVelocity = local.angularVelocity * 0.65 + remote.angularVelocity * 0.35;
           }
           break;
@@ -342,7 +364,6 @@ export default function App() {
 
   const handleLeaveJamRoom = useCallback(() => {
     jamManagerRef.current?.leaveRoom();
-    // Clean ?room= param from address bar so reload starts fresh
     if (window.location.search.includes('room=')) {
       const url = new URL(window.location.href);
       url.searchParams.delete('room');
@@ -357,7 +378,7 @@ export default function App() {
     if (next) {
       const baseVel = bpmToAngularVelocity(stateRef.current.bpm);
       for (const ring of ringPhysicsRef.current) {
-        if (Math.abs(ring.angularVelocity) < 0.1) {
+        if (Math.abs(ring.angularVelocity) < 0.05) {
           ring.angularVelocity =
             stateRef.current.spinMode === 'lock' && ring.lockedSpeedRatio !== null
               ? baseVel * ring.lockedSpeedRatio
@@ -413,18 +434,83 @@ export default function App() {
     });
   }, []);
 
+  const handleSetRingSpeedMultiplier = useCallback((ringIndex: number, multiplier: number) => {
+    if (ringIndex < 0 || ringIndex >= NUM_RINGS) return;
+    const clamped = Math.max(-3.0, Math.min(3.0, Math.round(multiplier * 20) / 20));
+    const baseVel = bpmToAngularVelocity(stateRef.current.bpm);
+    const ring = ringPhysicsRef.current[ringIndex];
+    ring.lockedSpeedRatio = clamped;
+    ring.angularVelocity = stateRef.current.isPlaying ? baseVel * clamped : 0;
+    if (stateRef.current.spinMode !== 'lock') {
+      setSpinMode('lock');
+      jamManagerRef.current?.sendAction({
+        type: 'spin_mode_change',
+        spinMode: 'lock',
+        actorSeat: stateRef.current.localSeat,
+      });
+    }
+    jamManagerRef.current?.sendAction({
+      type: 'ring_spin',
+      ringIndex,
+      rotation: ring.rotation,
+      angularVelocity: ring.angularVelocity,
+      lockedSpeedRatio: ring.lockedSpeedRatio,
+      isDragging: false,
+      actorSeat: stateRef.current.localSeat,
+    });
+  }, []);
+
+  const handleResetRingSpeed = useCallback((ringIndex: number) => {
+    if (ringIndex < 0 || ringIndex >= NUM_RINGS) return;
+    synthEngine.playMechanicalClick(1020, 0.04);
+    const resetRing = resetSingleRingToOrigin(stateRef.current.isPlaying, stateRef.current.bpm);
+    ringPhysicsRef.current[ringIndex] = resetRing;
+    ringDriftCorrectionRef.current[ringIndex] = 0;
+    ringSpeedRatiosRef.current[ringIndex] = 1;
+    jamManagerRef.current?.sendAction({
+      type: 'ring_spin',
+      ringIndex,
+      rotation: resetRing.rotation,
+      angularVelocity: resetRing.angularVelocity,
+      lockedSpeedRatio: null,
+      isDragging: false,
+      actorSeat: stateRef.current.localSeat,
+    });
+  }, []);
+
   const handleSyncRingSpeeds = useCallback(() => {
     synthEngine.ensureContext();
     synthEngine.playMechanicalClick(1040, 0.05);
-    const baseVel = bpmToAngularVelocity(stateRef.current.bpm);
-    for (const ring of ringPhysicsRef.current) {
-      ring.lockedSpeedRatio = null;
-      ring.angularVelocity = stateRef.current.isPlaying ? baseVel : 0;
-    }
+    ringPhysicsRef.current = resetRingPhysicsToOrigin(
+      stateRef.current.isPlaying,
+      stateRef.current.bpm,
+    );
+    ringDriftCorrectionRef.current = [0, 0, 0, 0, 0];
+    ringSpeedRatiosRef.current = [1, 1, 1, 1, 1];
     jamManagerRef.current?.sendAction({
       type: 'sync_speeds',
       rings: snapshotRings(ringPhysicsRef.current),
       actorSeat: stateRef.current.localSeat,
+    });
+  }, []);
+
+  const handleSetRingVolume = useCallback((ringIndex: number, volume: number) => {
+    const clamped = Math.max(0, Math.min(1, volume));
+    synthEngine.setRingVolume(ringIndex, clamped);
+    setRingVolumes((prev) => {
+      const next = [...prev];
+      next[ringIndex] = clamped;
+      return next;
+    });
+  }, []);
+
+  const handleToggleRingMute = useCallback((ringIndex: number) => {
+    synthEngine.playMechanicalClick(740, 0.04);
+    setRingMutes((prev) => {
+      const next = [...prev];
+      next[ringIndex] = !next[ringIndex];
+      synthEngine.setRingMuted(ringIndex, next[ringIndex]);
+      return next;
     });
   }, []);
 
@@ -507,7 +593,6 @@ export default function App() {
     setPlayheads(nextHeads);
     setBpm(preset.bpm);
     setAudioMode(preset.mode);
-    // Re-sync platter speeds cleanly on preset switch
     const baseVel = bpmToAngularVelocity(preset.bpm);
     for (const ring of ringPhysicsRef.current) {
       ring.lockedSpeedRatio = null;
@@ -561,6 +646,66 @@ export default function App() {
     });
   }, []);
 
+  const handleResetDefaults = useCallback(() => {
+    synthEngine.ensureContext();
+    synthEngine.playMechanicalClick(600, 0.055);
+    const emptyPads = createEmptyPads();
+    const defaultHeads: [boolean, boolean, boolean, boolean] = [true, false, false, false];
+    setIsPlaying(false);
+    setPresetIndex(-1);
+    setPresetLabel('Empty');
+    setPads(emptyPads);
+    setPlayheads(defaultHeads);
+    setBpm(DEFAULT_BPM);
+    setAudioMode(1);
+    setSpinMode('lock');
+    setRingVolumes([1, 1, 1, 1, 1]);
+    setRingMutes([false, false, false, false, false]);
+    ringPhysicsRef.current = resetRingPhysicsToOrigin(false, DEFAULT_BPM);
+    ringDriftCorrectionRef.current = [0, 0, 0, 0, 0];
+    ringSpeedRatiosRef.current = [1, 1, 1, 1, 1];
+    for (let i = 0; i < NUM_RINGS; i++) {
+      synthEngine.setRingVolume(i, 1);
+      synthEngine.setRingMuted(i, false);
+    }
+    const zeroedRings = snapshotRings(ringPhysicsRef.current);
+    jamManagerRef.current?.sendAction({
+      type: 'preset_sync',
+      pads: emptyPads,
+      playheads: defaultHeads,
+      bpm: DEFAULT_BPM,
+      audioMode: 1,
+      presetName: 'Empty',
+      rings: zeroedRings,
+      actorSeat: stateRef.current.localSeat,
+    });
+    jamManagerRef.current?.sendAction({
+      type: 'transport',
+      isPlaying: false,
+      rings: zeroedRings,
+      actorSeat: stateRef.current.localSeat,
+    });
+  }, []);
+
+  const handleToggleDevPanel = useCallback(() => {
+    if (!isDevUnlocked) {
+      setDevPasscodeOpen(true);
+      return;
+    }
+    setDevPanelOpen((prev) => !prev);
+  }, [isDevUnlocked]);
+
+  const handleDevUnlocked = useCallback(() => {
+    setIsDevUnlocked(true);
+    try {
+      window.sessionStorage.setItem('doner1_dev_unlocked', '1');
+    } catch {
+      // ignore sandbox storage restrictions
+    }
+    setDevPasscodeOpen(false);
+    setDevPanelOpen(true);
+  }, []);
+
   const handleToggleRecord = useCallback(() => {
     synthEngine.ensureContext();
     synthEngine.playMechanicalClick(780, 0.06);
@@ -570,12 +715,11 @@ export default function App() {
       return;
     }
 
-    // Automatically start playback if user hits Record while stopped so the captured loop has audio
     if (!stateRef.current.isPlaying) {
       setIsPlaying(true);
       const baseVel = bpmToAngularVelocity(stateRef.current.bpm);
       for (const ring of ringPhysicsRef.current) {
-        if (Math.abs(ring.angularVelocity) < 0.1) {
+        if (Math.abs(ring.angularVelocity) < 0.05) {
           ring.angularVelocity = baseVel;
         }
       }
@@ -615,6 +759,7 @@ export default function App() {
   // Keyboard shortcuts: Space = Play/Stop, R = Record 10s, M = Toggle Audio Mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (devPasscodeOpen) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === 'Space') {
         e.preventDefault();
@@ -627,7 +772,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleTogglePlay, handleToggleRecord, handleToggleMode]);
+  }, [devPasscodeOpen, handleTogglePlay, handleToggleRecord, handleToggleMode]);
 
   const totalActivePads = useMemo(
     () => pads.reduce((acc, row) => acc + row.filter(Boolean).length, 0),
@@ -649,6 +794,8 @@ export default function App() {
       data-has-recording={recording ? 'true' : 'false'}
       data-active-pads={totalActivePads}
       data-bpm={bpm}
+      data-dev-unlocked={isDevUnlocked ? 'true' : 'false'}
+      data-dev-panel={devPanelOpen ? 'open' : 'closed'}
       data-jam-role={jamSession.role}
       data-jam-status={jamSession.status}
       data-jam-players={jamSession.players.length}
@@ -664,6 +811,7 @@ export default function App() {
         spinMode={spinMode}
         isRecording={isRecording}
         recordRemaining={recordRemaining}
+        devPanelOpen={devPanelOpen}
         ringPhysicsRef={ringPhysicsRef}
         ringSpeedRatiosRef={ringSpeedRatiosRef}
         ringDriftCorrectionRef={ringDriftCorrectionRef}
@@ -680,28 +828,61 @@ export default function App() {
       />
 
       <MinimalHud
-        isPlaying={isPlaying}
-        bpm={bpm}
-        audioMode={audioMode}
-        spinMode={spinMode}
-        playheads={playheads}
-        presetName={presetLabel}
         isRecording={isRecording}
         recordRemaining={recordRemaining}
         recording={recording}
         jamSession={jamSession}
+        devPanelOpen={devPanelOpen}
+        isDevUnlocked={isDevUnlocked}
         onOpenJamModal={() => setJamModalOpen(true)}
+        onToggleDevPanel={handleToggleDevPanel}
+        onToggleRecord={handleToggleRecord}
+        onDismissRecording={handleDismissRecording}
+      />
+
+      <DevPasscodeModal
+        open={devPasscodeOpen}
+        onClose={() => setDevPasscodeOpen(false)}
+        onUnlocked={handleDevUnlocked}
+      />
+
+      <DevPanel
+        open={devPanelOpen}
+        pads={pads}
+        playheads={playheads}
+        isPlaying={isPlaying}
+        bpm={bpm}
+        audioMode={audioMode}
+        spinMode={spinMode}
+        presetName={presetLabel}
+        isRecording={isRecording}
+        recordRemaining={recordRemaining}
+        recording={recording}
+        ringPhysicsRef={ringPhysicsRef}
+        ringSpeedRatiosRef={ringSpeedRatiosRef}
+        ringVolumes={ringVolumes}
+        ringMutes={ringMutes}
+        jamSession={jamSession}
+        onHidePanel={() => setDevPanelOpen(false)}
+        onTogglePad={handleTogglePad}
         onTogglePlay={handleTogglePlay}
+        onChangeBpm={handleChangeBpm}
         onSetAudioMode={handleSetAudioMode}
         onSetSpinMode={handleSetSpinMode}
         onTogglePlayhead={handleTogglePlayhead}
-        onChangeBpm={handleChangeBpm}
+        onSetRingSpeedMultiplier={handleSetRingSpeedMultiplier}
+        onResetRingSpeed={handleResetRingSpeed}
+        onSyncAllRingSpeeds={handleSyncRingSpeeds}
+        onSetRingVolume={handleSetRingVolume}
+        onToggleRingMute={handleToggleRingMute}
         onNextPreset={handleNextPreset}
         onRandomizePattern={handleRandomizePattern}
         onClearPads={handleClearPads}
-        onSyncRingSpeeds={handleSyncRingSpeeds}
+        onResetDefaults={handleResetDefaults}
         onToggleRecord={handleToggleRecord}
-        onDismissRecording={handleDismissRecording}
+        onOpenJamModal={() => setJamModalOpen(true)}
+        onCreateJamRoom={handleCreateJamRoom}
+        onLeaveJamRoom={handleLeaveJamRoom}
       />
 
       <JamSessionModal

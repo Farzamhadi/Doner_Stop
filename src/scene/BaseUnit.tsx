@@ -5,7 +5,7 @@ import { AudioMode, MAX_BPM, MIN_BPM, SpinPhysicsMode } from '../engine/sequence
 import { synthEngine } from '../audio/synthEngine';
 import { createBaseChassisGeometry, createBaseFlangeGeometry } from './geometries';
 import {
-  createFrontPanelDecalTexture,
+  createMetallicFlakeBumpTexture,
   createTopDeckDecalTexture,
   drawOledCanvas,
 } from './textures';
@@ -28,6 +28,8 @@ export interface BaseUnitProps {
   onDragLockChange: (locked: boolean) => void;
 }
 
+const SIDE_ANGLES = [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2] as const;
+
 export const BaseUnit: React.FC<BaseUnitProps> = ({
   isPlaying,
   bpm,
@@ -37,7 +39,6 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
   isRecording,
   recordRemaining,
   ringSpeedRatiosRef,
-  plasticBump,
   brushedSteelMap,
   onTogglePlay,
   onToggleMode,
@@ -47,14 +48,14 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
 }) => {
   const { gl } = useThree();
 
-  // Geometries
+  // Geometries & procedural surface maps
   const chassisGeo = useMemo(() => createBaseChassisGeometry(2.48, 2.48, 1.12, 0.14), []);
   const flangeGeo = useMemo(() => createBaseFlangeGeometry(), []);
-  const frontDecalTex = useMemo(() => createFrontPanelDecalTexture(), []);
+  const metallicFlakeBump = useMemo(() => createMetallicFlakeBumpTexture(), []);
   const topDecalTex = useMemo(() => createTopDeckDecalTexture(), []);
 
   // OLED dynamic canvas texture
-  const { oledCanvas, oledCtx, oledTex } = useMemo(() => {
+  const { oledCtx, oledTex } = useMemo(() => {
     const canvas = document.createElement('canvas');
     canvas.width = 340;
     canvas.height = 172;
@@ -63,68 +64,52 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
-    return { oledCanvas: canvas, oledCtx: ctx, oledTex: tex };
+    return { oledCtx: ctx, oledTex: tex };
   }, []);
 
   useEffect(() => {
     const maxAniso = gl.capabilities.getMaxAnisotropy();
-    frontDecalTex.anisotropy = maxAniso;
     topDecalTex.anisotropy = maxAniso;
     oledTex.anisotropy = maxAniso;
-  }, [gl, frontDecalTex, topDecalTex, oledTex]);
+    metallicFlakeBump.anisotropy = maxAniso;
+  }, [gl, topDecalTex, oledTex, metallicFlakeBump]);
 
   useEffect(() => {
     return () => {
       chassisGeo.dispose();
       flangeGeo.dispose();
-      frontDecalTex.dispose();
+      metallicFlakeBump.dispose();
       topDecalTex.dispose();
       oledTex.dispose();
     };
-  }, [chassisGeo, flangeGeo, frontDecalTex, topDecalTex, oledTex]);
+  }, [chassisGeo, flangeGeo, metallicFlakeBump, topDecalTex, oledTex]);
 
-  // Speaker grille InstancedMesh across all 4 sides of the base chassis
+  // Identical compact speaker grille InstancedMesh on all 4 vertical sides of the base box
   const grilleRef = useRef<THREE.InstancedMesh>(null);
   const grillePositions = useMemo(() => {
     const mats: THREE.Matrix4[] = [];
     const dummy = new THREE.Object3D();
+    const rotYMat = new THREE.Matrix4();
+    const localPos = new THREE.Vector3();
 
-    // Front (+Z): 15 cols x 6 rows in upper-right quadrant (matching reference image)
-    for (let row = 0; row < 6; row++) {
-      for (let col = 0; col < 15; col++) {
-        // Staggered hexagonal-feel speaker array
-        const x = 0.04 + col * 0.068 + (row % 2 === 0 ? 0 : 0.034);
-        const y = 0.56 + row * 0.068;
-        if (x > 1.06) continue;
-        dummy.position.set(x, y, 1.242);
-        dummy.rotation.set(Math.PI / 2, 0, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        mats.push(dummy.matrix.clone());
-      }
-    }
+    // Centered 13 cols x 5 rows perforated speaker grille on each of the 4 vertical sides
+    const cols = 13;
+    const rows = 5;
+    const spacing = 0.074;
+    const centerY = 0.56;
+    for (const angle of SIDE_ANGLES) {
+      rotYMat.makeRotationY(angle);
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+          const lx = (col - (cols - 1) / 2) * spacing;
+          const ly = centerY + (row - (rows - 1) / 2) * spacing;
+          const lz = 1.242;
 
-    // Back (-Z): symmetric centered grille
-    for (let row = 0; row < 5; row++) {
-      for (let col = 0; col < 16; col++) {
-        const x = -0.54 + col * 0.072;
-        const y = 0.52 + row * 0.072;
-        dummy.position.set(x, y, -1.242);
-        dummy.rotation.set(-Math.PI / 2, 0, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
-        mats.push(dummy.matrix.clone());
-      }
-    }
-
-    // Right (+X) and Left (-X): side acoustic grilles
-    for (const side of [-1, 1]) {
-      for (let row = 0; row < 5; row++) {
-        for (let col = 0; col < 14; col++) {
-          const z = -0.48 + col * 0.074;
-          const y = 0.52 + row * 0.074;
-          dummy.position.set(side * 1.242, y, z);
-          dummy.rotation.set(0, 0, side > 0 ? -Math.PI / 2 : Math.PI / 2);
+          localPos.set(lx, ly, lz).applyMatrix4(rotYMat);
+          dummy.position.copy(localPos);
+          // Orient cylinder axis outward along the face normal
+          dummy.rotation.set(0, angle, 0);
+          dummy.rotateX(Math.PI / 2);
           dummy.scale.set(1, 1, 1);
           dummy.updateMatrix();
           mats.push(dummy.matrix.clone());
@@ -145,7 +130,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
     mesh.computeBoundingSphere();
   }, [grillePositions]);
 
-  // Corner & flange stainless screws InstancedMesh
+  // Top-deck & central flange stainless screws InstancedMesh (clean vertical sides with zero clutter)
   const screwRef = useRef<THREE.InstancedMesh>(null);
   const screwMatrices = useMemo(() => {
     const mats: THREE.Matrix4[] = [];
@@ -157,16 +142,6 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
       for (const sz of [-topOffset, topOffset]) {
         dummy.position.set(sx, 1.158, sz);
         dummy.rotation.set(0, 0, 0);
-        dummy.updateMatrix();
-        mats.push(dummy.matrix.clone());
-      }
-    }
-
-    // 4 front-face corner screws
-    for (const sx of [-1.07, 1.07]) {
-      for (const sy of [0.16, 1.0]) {
-        dummy.position.set(sx, sy, 1.241);
-        dummy.rotation.set(Math.PI / 2, 0, 0);
         dummy.updateMatrix();
         mats.push(dummy.matrix.clone());
       }
@@ -194,9 +169,8 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
     mesh.computeBoundingSphere();
   }, [screwMatrices]);
 
-  // Animated control refs
+  // Animated top-deck control refs
   const topPlayBtnRef = useRef<THREE.Group>(null);
-  const frontPlayBtnRef = useRef<THREE.Group>(null);
   const recBtnRef = useRef<THREE.Group>(null);
   const modeTogglePivotRef = useRef<THREE.Group>(null);
   const encoderKnobRef = useRef<THREE.Group>(null);
@@ -217,7 +191,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
       if (!encoderDragRef.current.active) return;
       const dy = encoderDragRef.current.startY - e.clientY;
       const nextBpm = Math.round(
-        Math.max(MIN_BPM, Math.min(MAX_BPM, encoderDragRef.current.startBpm + dy * 0.45)),
+        Math.max(MIN_BPM, Math.min(MAX_BPM, encoderDragRef.current.startBpm + dy * 0.5)),
       );
       onChangeBpm(nextBpm);
     };
@@ -272,10 +246,6 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
     if (topPlayBtnRef.current) {
       topPlayBtnRef.current.position.y =
         1.168 - playPressAnimRef.current * 0.032 - (isPlaying ? 0.008 : 0);
-    }
-    if (frontPlayBtnRef.current) {
-      frontPlayBtnRef.current.position.z =
-        1.245 - playPressAnimRef.current * 0.028 - (isPlaying ? 0.006 : 0);
     }
     if (recBtnRef.current) {
       recBtnRef.current.position.y =
@@ -358,74 +328,62 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
       ].map((pos, i) => (
         <mesh key={i} position={pos as [number, number, number]} castShadow receiveShadow>
           <cylinderGeometry args={[0.12, 0.13, 0.045, 20]} />
-          <meshStandardMaterial color="#252422" roughness={0.88} metalness={0.05} />
+          <meshStandardMaterial color="#1f1e1c" roughness={0.88} metalness={0.05} />
         </mesh>
       ))}
 
-      {/* Main Beveled Matte Off-White Chassis */}
+      {/* Main Beveled Metallic Persian Deep Red Chassis (#7A121D / #8B1522) */}
       <mesh geometry={chassisGeo} castShadow receiveShadow>
-        <meshStandardMaterial
-          color="#dcd8ce"
-          roughness={0.72}
-          metalness={0.04}
-          bumpMap={plasticBump}
-          bumpScale={0.0028}
+        <meshPhysicalMaterial
+          color="#831420"
+          roughness={0.32}
+          metalness={0.65}
+          clearcoat={0.85}
+          clearcoatRoughness={0.14}
+          bumpMap={metallicFlakeBump}
+          bumpScale={0.0024}
         />
       </mesh>
 
-      {/* Recessed Top Deck Silkscreen Overlay */}
+      {/* Recessed Top Deck Architectural Hairline & Front Playhead Chevron (No Text) */}
       <mesh position={[0, 1.122, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[2.36, 2.36]} />
         <meshStandardMaterial
           map={topDecalTex}
           transparent
-          roughness={0.72}
-          metalness={0.02}
+          roughness={0.4}
+          metalness={0.1}
           polygonOffset
           polygonOffsetFactor={-1}
           polygonOffsetUnits={-1}
         />
       </mesh>
 
-      {/* Front Face Silkscreen Typography & Jack Legend Overlay */}
-      <mesh position={[0, 0.56, 1.242]}>
-        <planeGeometry args={[2.34, 1.02]} />
-        <meshStandardMaterial
-          map={frontDecalTex}
-          transparent
-          roughness={0.72}
-          metalness={0.02}
-          polygonOffset
-          polygonOffsetFactor={-1}
-          polygonOffsetUnits={-1}
-        />
-      </mesh>
-
-      {/* Speaker Grille Perforations on All 4 Sides (InstancedMesh) */}
+      {/* Identical Centered Perforated Speaker Grilles on All 4 Vertical Sides (InstancedMesh) */}
       <instancedMesh
         ref={grilleRef}
         args={[undefined, undefined, grillePositions.length]}
         frustumCulled={false}
       >
-        <cylinderGeometry args={[0.022, 0.022, 0.012, 12]} />
-        <meshStandardMaterial color="#181715" roughness={0.9} metalness={0.1} />
+        <cylinderGeometry args={[0.021, 0.021, 0.012, 12]} />
+        <meshStandardMaterial color="#14090b" roughness={0.88} metalness={0.15} />
       </instancedMesh>
 
-      {/* Corner & Flange Brushed Stainless Screws (InstancedMesh) */}
+      {/* Top-Deck & Central Flange Brushed Stainless Screws (InstancedMesh) */}
       <instancedMesh
         ref={screwRef}
         args={[undefined, undefined, screwMatrices.length]}
         frustumCulled={false}
       >
         <cylinderGeometry args={[0.032, 0.032, 0.016, 12]} />
-        <meshStandardMaterial color="#8f9296" roughness={0.32} metalness={0.88} />
+        <meshStandardMaterial color="#a6abb2" roughness={0.28} metalness={0.9} />
       </instancedMesh>
 
       {/* Central Stainless-Steel Mounting Flange */}
       <mesh geometry={flangeGeo} position={[0, 1.12, 0]} castShadow receiveShadow>
         <meshPhysicalMaterial
-          color="#969ca4"
-          roughness={0.28}
+          color="#a6acb4"
+          roughness={0.26}
           metalness={0.94}
           anisotropy={0.75}
           bumpMap={brushedSteelMap}
@@ -433,12 +391,12 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         />
       </mesh>
 
-      {/* ==================== TOP DECK: RED PLAY BUTTON ==================== */}
+      {/* ==================== TOP DECK: PLAY BUTTON ==================== */}
       <group position={[-0.66, 0, 0.74]}>
-        {/* Recessed Bezel */}
+        {/* Recessed Dark Metallic Crimson Bezel */}
         <mesh position={[0, 1.132, 0]} receiveShadow>
           <cylinderGeometry args={[0.275, 0.285, 0.025, 32]} />
-          <meshStandardMaterial color="#c9c5bc" roughness={0.62} metalness={0.08} />
+          <meshStandardMaterial color="#420a10" roughness={0.42} metalness={0.55} />
         </mesh>
         {/* Interactive Red Circular Button */}
         <group
@@ -453,14 +411,14 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
             <meshPhysicalMaterial
               color="#e6352b"
               emissive={isPlaying ? '#ff3b2f' : '#000000'}
-              emissiveIntensity={isPlaying ? 0.22 : 0}
-              roughness={0.36}
-              metalness={0.04}
-              clearcoat={0.22}
-              clearcoatRoughness={0.35}
+              emissiveIntensity={isPlaying ? 0.28 : 0}
+              roughness={0.34}
+              metalness={0.06}
+              clearcoat={0.26}
+              clearcoatRoughness={0.3}
             />
           </mesh>
-          {/* Embossed White Play Triangle */}
+          {/* Embossed Crisp White Play Triangle */}
           <mesh position={[0.015, 0.04, 0]} rotation={[-Math.PI / 2, 0, -Math.PI / 2]}>
             <circleGeometry args={[0.095, 3]} />
             <meshStandardMaterial color="#f8f7f2" roughness={0.4} metalness={0.0} />
@@ -478,26 +436,26 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         {/* Circular Metal Washer Bezel */}
         <mesh position={[0, 0.018, 0]} castShadow receiveShadow>
           <cylinderGeometry args={[0.145, 0.16, 0.036, 24]} />
-          <meshStandardMaterial color="#a8abb0" roughness={0.3} metalness={0.85} />
+          <meshStandardMaterial color="#b4b8be" roughness={0.28} metalness={0.88} />
         </mesh>
         {/* Dark Housing Well */}
         <mesh position={[0, 0.04, 0]}>
           <cylinderGeometry args={[0.09, 0.09, 0.03, 20]} />
-          <meshStandardMaterial color="#2a2927" roughness={0.75} metalness={0.2} />
+          <meshStandardMaterial color="#232220" roughness={0.75} metalness={0.2} />
         </mesh>
         {/* Tilting Mechanical Lever */}
         <group ref={modeTogglePivotRef} position={[0, 0.045, 0]}>
           <mesh position={[0, 0.095, 0]} castShadow>
             <boxGeometry args={[0.068, 0.18, 0.095]} />
-            <meshStandardMaterial color="#3c3a37" roughness={0.48} metalness={0.35} />
+            <meshStandardMaterial color="#3c3a37" roughness={0.45} metalness={0.42} />
           </mesh>
           {/* Tip indicator stripe */}
           <mesh position={[0, 0.186, 0]}>
             <boxGeometry args={[0.056, 0.012, 0.082]} />
             <meshStandardMaterial
-              color={audioMode === 1 ? '#ff6b2b' : '#38bdf8'}
-              emissive={audioMode === 1 ? '#ff6b2b' : '#38bdf8'}
-              emissiveIntensity={0.7}
+              color={audioMode === 1 ? '#ffb84d' : '#38bdf8'}
+              emissive={audioMode === 1 ? '#ffb84d' : '#38bdf8'}
+              emissiveIntensity={0.85}
             />
           </mesh>
         </group>
@@ -508,7 +466,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         {/* Dark Machined Outer Rim */}
         <mesh position={[0, 1.135, 0]} castShadow receiveShadow>
           <cylinderGeometry args={[0.205, 0.215, 0.035, 32]} />
-          <meshStandardMaterial color="#262523" roughness={0.45} metalness={0.35} />
+          <meshStandardMaterial color="#22211f" roughness={0.42} metalness={0.42} />
         </mesh>
         {/* Tactile Crimson Record Cap */}
         <group
@@ -521,12 +479,12 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
           <mesh castShadow receiveShadow>
             <cylinderGeometry args={[0.165, 0.172, 0.068, 32]} />
             <meshPhysicalMaterial
-              color="#c82521"
+              color="#d42b24"
               emissive={isRecording ? '#ff2c24' : '#000000'}
-              emissiveIntensity={isRecording ? 0.55 : 0}
-              roughness={0.35}
-              metalness={0.05}
-              clearcoat={0.25}
+              emissiveIntensity={isRecording ? 0.6 : 0}
+              roughness={0.34}
+              metalness={0.06}
+              clearcoat={0.28}
             />
           </mesh>
           {/* Subtle central white record dot */}
@@ -539,7 +497,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         <mesh position={[-0.27, 1.136, 0]}>
           <sphereGeometry args={[0.034, 16, 16]} />
           <meshStandardMaterial
-            color={isRecording ? '#ff2a22' : '#4a2321'}
+            color={isRecording ? '#ff2a22' : '#3a1416'}
             emissive={isRecording ? '#ff2219' : '#000000'}
             emissiveIntensity={isRecording ? 2.6 : 0}
             roughness={0.22}
@@ -552,7 +510,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         {/* Dark Recessed Bezel */}
         <mesh position={[0, 0.008, 0]} receiveShadow>
           <boxGeometry args={[0.66, 0.02, 0.35]} />
-          <meshStandardMaterial color="#181a1c" roughness={0.35} metalness={0.25} />
+          <meshStandardMaterial color="#141618" roughness={0.32} metalness={0.3} />
         </mesh>
         {/* Live Emissive OLED Canvas Plane */}
         <mesh position={[0, 0.0195, 0]} rotation={[-Math.PI / 2, 0, 0]}>
@@ -561,7 +519,7 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
             map={oledTex}
             emissiveMap={oledTex}
             emissive="#ffffff"
-            emissiveIntensity={0.92}
+            emissiveIntensity={0.94}
             roughness={0.14}
             metalness={0.05}
             polygonOffset
@@ -580,15 +538,15 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
         {/* Collar */}
         <mesh position={[0, 0.015, 0]}>
           <cylinderGeometry args={[0.175, 0.185, 0.03, 28]} />
-          <meshStandardMaterial color="#bdb9b0" roughness={0.5} metalness={0.4} />
+          <meshStandardMaterial color="#9ea4ac" roughness={0.38} metalness={0.78} />
         </mesh>
         {/* Rotatable Knurled Metal Knob */}
         <group ref={encoderKnobRef} position={[0, 0.125, 0]}>
           <mesh castShadow receiveShadow>
             <cylinderGeometry args={[0.142, 0.148, 0.2, 32]} />
             <meshPhysicalMaterial
-              color="#a6acb4"
-              roughness={0.26}
+              color="#b4bac2"
+              roughness={0.25}
               metalness={0.94}
               anisotropy={0.75}
               bumpMap={brushedSteelMap}
@@ -598,80 +556,10 @@ export const BaseUnit: React.FC<BaseUnitProps> = ({
           {/* Dark machined index notch */}
           <mesh position={[0, 0.102, 0.075]}>
             <boxGeometry args={[0.022, 0.01, 0.08]} />
-            <meshStandardMaterial color="#252422" roughness={0.6} />
+            <meshStandardMaterial color="#1e1d1b" roughness={0.6} />
           </mesh>
         </group>
       </group>
-
-      {/* ==================== FRONT FACE: SYNCED RED PLAY BUTTON ==================== */}
-      <group position={[-0.78, 0.25, 0]}>
-        <mesh position={[0, 0, 1.24]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[0.148, 0.154, 0.016, 28]} />
-          <meshStandardMaterial color="#c9c5bc" roughness={0.6} />
-        </mesh>
-        <group
-          ref={frontPlayBtnRef}
-          position={[0, 0, 1.245]}
-          onClick={handlePlayClick}
-          onPointerOver={() => (document.body.style.cursor = 'pointer')}
-          onPointerOut={() => (document.body.style.cursor = 'auto')}
-        >
-          <mesh rotation={[Math.PI / 2, 0, 0]} castShadow>
-            <cylinderGeometry args={[0.132, 0.138, 0.045, 32]} />
-            <meshPhysicalMaterial
-              color="#e6352b"
-              emissive={isPlaying ? '#ff3b2f' : '#000000'}
-              emissiveIntensity={isPlaying ? 0.25 : 0}
-              roughness={0.36}
-              clearcoat={0.2}
-            />
-          </mesh>
-          {/* Crisp white play symbol on front red button */}
-          <mesh position={[0.008, 0, 0.024]} rotation={[0, 0, -Math.PI / 2]}>
-            <circleGeometry args={[0.052, 3]} />
-            <meshStandardMaterial color="#f8f7f2" roughness={0.4} />
-          </mesh>
-        </group>
-      </group>
-
-      {/* ==================== FRONT FACE: STATUS LEDs ==================== */}
-      {[
-        { x: -0.49, active: audioMode === 1, color: '#ff8a2b' },
-        { x: -0.38, active: audioMode === 2, color: '#38bdf8' },
-        { x: -0.27, active: isPlaying, color: '#2ee6c5' },
-        { x: -0.16, active: isRecording, color: '#ff3028' },
-      ].map((led, idx) => (
-        <mesh key={idx} position={[led.x, 0.22, 1.244]}>
-          <sphereGeometry args={[0.022, 14, 14]} />
-          <meshStandardMaterial
-            color={led.active ? led.color : '#3c3a36'}
-            emissive={led.active ? led.color : '#000000'}
-            emissiveIntensity={led.active ? 2.2 : 0}
-            roughness={0.25}
-          />
-        </mesh>
-      ))}
-
-      {/* ==================== FRONT FACE: 3.5mm AUDIO & HEADPHONE JACKS ==================== */}
-      {[0.25, 0.56, 0.87].map((jx, idx) => (
-        <group key={idx} position={[jx, 0.22, 1.242]} rotation={[Math.PI / 2, 0, 0]}>
-          {/* Machined Steel Nut Collar */}
-          <mesh>
-            <cylinderGeometry args={[0.072, 0.076, 0.022, 24]} />
-            <meshStandardMaterial color="#8f9399" roughness={0.28} metalness={0.92} />
-          </mesh>
-          {/* Inner Black 3.5mm Sleeve */}
-          <mesh position={[0, 0.005, 0]}>
-            <cylinderGeometry args={[0.052, 0.052, 0.022, 20]} />
-            <meshStandardMaterial color="#181818" roughness={0.75} metalness={0.2} />
-          </mesh>
-          {/* Deep Jack Bore */}
-          <mesh position={[0, 0.009, 0]}>
-            <cylinderGeometry args={[0.036, 0.036, 0.022, 16]} />
-            <meshStandardMaterial color="#050505" roughness={0.95} />
-          </mesh>
-        </group>
-      ))}
     </group>
   );
 };
